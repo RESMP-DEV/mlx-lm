@@ -513,6 +513,22 @@ def _make_sampler(args, tokenizer):
     )
 
 
+def _sampler_key(args, tokenizer):
+    sampling = args.sampling
+    special_tokens = tuple(tokenizer.encode("\n")) + tuple(
+        tokenizer.eos_token_ids or ()
+    )
+    return (
+        sampling.temperature,
+        sampling.top_p,
+        sampling.top_k,
+        sampling.min_p,
+        sampling.xtc_probability,
+        sampling.xtc_threshold,
+        special_tokens,
+    )
+
+
 def _make_logits_processors(args):
     return make_logits_processors(
         args.logits.logit_bias,
@@ -545,6 +561,7 @@ class ResponseGenerator:
         self.prompt_cache = prompt_cache
         self.requests = Queue()
         self._state_machine_cache = {}
+        self._sampler_cache = {}
 
         self._time_budget = TimeBudget()
         self._is_distributed = mx.distributed.init().size() > 1
@@ -587,6 +604,28 @@ class ResponseGenerator:
             logging.info(
                 f"- {cache_type}: {n_sequences} sequences, {n_bytes / 1e9:.2f} GB"
             )
+
+    def _make_sampler(self, args, tokenizer):
+        key = _sampler_key(args, tokenizer)
+        sampler = self._sampler_cache.get(key)
+        if sampler is None:
+            limit = max(
+                self.cli_args.decode_concurrency,
+                self.cli_args.prompt_concurrency,
+            )
+            if len(self._sampler_cache) >= limit:
+                self._sampler_cache.pop(next(iter(self._sampler_cache)))
+            sampler = _make_sampler(args, tokenizer)
+            self._sampler_cache[key] = sampler
+        return sampler
+
+    def _log_decode_step(self, batch_size, generator_seconds, server_seconds):
+        logging.info(
+            "Decode step: sequences=%d generator_ms=%.3f server_ms=%.3f",
+            batch_size,
+            generator_seconds * 1000,
+            server_seconds * 1000,
+        )
 
     def _next_request(self, timeout=None):
         request = None
@@ -921,7 +960,7 @@ class ResponseGenerator:
                         max_tokens=[args.max_tokens],
                         caches=[cache],
                         all_tokens=[prompt[:prompt_cache_count]],
-                        samplers=[_make_sampler(args, current_tokenizer)],
+                        samplers=[self._make_sampler(args, current_tokenizer)],
                         logits_processors=[_make_logits_processors(args)],
                         stop_sequences=[stop_sequences],
                     )
@@ -1000,7 +1039,10 @@ class ResponseGenerator:
 
                 uids_to_remove = []
                 for _ in self._time_budget:
+                    step_start = time.perf_counter()
+                    generator_start = time.perf_counter()
                     prompt_responses, gen_responses = batch_generator.next()
+                    generator_seconds = time.perf_counter() - generator_start
                     if not prompt_responses and not gen_responses:
                         break
 
@@ -1073,6 +1115,13 @@ class ResponseGenerator:
 
                         if result["ctx"]._should_stop:
                             uids_to_remove.append(r.uid)
+
+                    if gen_responses:
+                        self._log_decode_step(
+                            len(gen_responses),
+                            generator_seconds,
+                            time.perf_counter() - step_start,
+                        )
 
                 uids_to_remove = self._share_object(uids_to_remove)
                 if uids_to_remove:
