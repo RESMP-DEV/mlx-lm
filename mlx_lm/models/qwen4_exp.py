@@ -557,6 +557,23 @@ def _gdn_output(
 _compiled_gdn_output = mx.compile(_gdn_output)
 
 
+def _can_compile_gdn_output(projection: Any) -> bool:
+    """Report whether the compiled GDN output kernel can serve a projection.
+
+    The kernel runs an MXFP4 quantized matmul, so it needs the scales of a
+    matching quantized projection. A dense BF16 projection has no scales, so
+    the eager path must serve it.
+    """
+    return (
+        getattr(projection, "mode", None) == "mxfp4"
+        and getattr(projection, "bits", None) == 4
+        and getattr(projection, "group_size", None) == 32
+        and getattr(projection, "scales", None) is not None
+        and getattr(projection, "biases", None) is None
+        and getattr(projection, "bias", None) is None
+    )
+
+
 class GatedDeltaNet(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -606,6 +623,7 @@ class GatedDeltaNet(nn.Module):
         )
         self.out_proj = nn.Linear(self.value_dim, d, bias=False)
         self.compiled_output = None
+        self.compiled_output_supported = False
 
     def _fuse_pair(self, first: str, second: str) -> bool:
         first_module, second_module = getattr(self, first), getattr(self, second)
@@ -658,9 +676,14 @@ class GatedDeltaNet(nn.Module):
         return self.out_proj(self.norm(out, z).reshape(*out.shape[:-2], -1))
 
     def compile_decode(self):
+        # The compiled kernel needs the scales of an MXFP4 projection. A dense
+        # BF16 projection has no scales, so it keeps the eager path.
         self.compiled_output = True
+        self.compiled_output_supported = _can_compile_gdn_output(self.out_proj)
 
     def _compiled_output(self, out: mx.array, z: mx.array) -> mx.array:
+        if not self.compiled_output_supported:
+            return self._output(out, z)
         return _compiled_gdn_output(
             out,
             z,
