@@ -557,6 +557,11 @@ def _gdn_output(
 _compiled_gdn_output = mx.compile(_gdn_output)
 
 
+def _uses_compiled_decode(x: mx.array, compiled: Any) -> bool:
+    """A compiled decode variant is selected only for a static T=1 shape."""
+    return compiled is not None and x.shape[1] == 1
+
+
 def _can_compile_gdn_output(projection: Any) -> bool:
     """Report whether the compiled GDN output kernel can serve a projection.
 
@@ -773,7 +778,7 @@ class GatedDeltaNet(nn.Module):
         if cache is not None:
             cache[1] = state
             cache.advance(S)
-        if self.compiled_output is not None and B == 1 and S == 1:
+        if _uses_compiled_decode(out, self.compiled_output):
             return self._compiled_output(out, z)
         return self._output(out, z)
 
@@ -809,7 +814,7 @@ class SparseMoeBlock(nn.Module):
         return out + mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
 
     def __call__(self, x: mx.array) -> mx.array:
-        if self.compiled_forward is not None and x.shape[0] == 1 and x.shape[1] == 1:
+        if _uses_compiled_decode(x, self.compiled_forward):
             return self.compiled_forward(x)
         return self._forward(x)
 
@@ -1008,7 +1013,7 @@ class NGramEmbedding(nn.Module):
     def _gid(self, ids: mx.array, prev_context: mx.array):
         backend = self.hash_backend
         if backend == "auto":
-            backend = "mlx" if ids.shape[0] == 1 else "host"
+            backend = "mlx"
         if backend == "mlx":
             return self._mlx_gids(ids, prev_context)
         return self._host_gids(ids, prev_context)
