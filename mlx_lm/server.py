@@ -1945,11 +1945,18 @@ class APIHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
 
+class ThreadingHTTPServerWithBacklog(ThreadingHTTPServer):
+    """Threading server that keeps a large backlog of pending connections."""
+
+    # The standard library default of 5 resets connections under load.
+    request_queue_size = 128
+
+
 def _run_http_server(
     host: str,
     port: int,
     response_generator,
-    server_class=ThreadingHTTPServer,
+    server_class=ThreadingHTTPServerWithBacklog,
     handler_class=APIHandler,
 ):
     server_address = (host, port)
