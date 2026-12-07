@@ -58,6 +58,8 @@ MODEL_REMAPPING = {
     "xverse": "llama",
     "gemma4_unified": "gemma4",  # encoder-free multimodal variant; vision/audio weights stripped by sanitize()
     "qwen4_exp_text": "qwen4_exp",  # transformers text-model type; the port handles the wrapper config
+    "qwen4_moe": "qwen4_exp",  # Qwen4-35B-A3B shares the qwen4_exp hybrid architecture at a smaller scale
+    "qwen4_moe_text": "qwen4_exp",  # transformers text-model type for the Qwen4 MoE wrapper
     "deepseek_v41_text": "deepseek_v41",
 }
 

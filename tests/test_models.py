@@ -936,6 +936,25 @@ class TestModels(unittest.TestCase):
         for i, s in enumerate(solo):
             self.assertTrue(mx.allclose(batched[i : i + 1], s, atol=1e-4))
 
+    def test_qwen4_moe_dispatch(self):
+        from mlx_lm.utils import _get_classes
+
+        config = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+        }
+        model, args = _get_classes(config)
+        self.assertEqual(model.__module__, "mlx_lm.models.qwen4_exp")
+        self.assertEqual(args.__module__, "mlx_lm.models.qwen4_exp")
+
+        text_config = {
+            "model_type": "qwen4_moe_text",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+        }
+        model, args = _get_classes(text_config)
+        self.assertEqual(model.__module__, "mlx_lm.models.qwen4_exp")
+        self.assertEqual(args.__module__, "mlx_lm.models.qwen4_exp")
+
     def test_qwen3_moe(self):
         from mlx_lm.models import qwen3_moe
 

@@ -548,6 +548,31 @@ class TestHybridCacheSerialization(unittest.TestCase):
         )
         self.assertTrue(bool(mx.array_equal(loaded[1][0], cache[1][0]).item()))
 
+    def test_layer_cache_is_not_trimmable_and_preserves_system_prefix(self):
+        from mlx_lm.models.cache import LRUPromptCache, can_trim_prompt_cache
+        from mlx_lm.models.qwen4_exp import _AttnCache, _LayerCache
+
+        sys_cache = [_AttnCache(), _LayerCache(4)]
+        sys_state = mx.ones((1, 1, 4), dtype=mx.bfloat16)
+        sys_cache[1][0] = sys_state
+        self.assertFalse(sys_cache[1].is_trimmable())
+        self.assertFalse(can_trim_prompt_cache(sys_cache))
+
+        full_cache = [_AttnCache(), _LayerCache(4)]
+        full_cache[1][0] = mx.full((1, 1, 4), 2.0, dtype=mx.bfloat16)
+
+        lru = LRUPromptCache(max_size=4)
+        lru.insert_cache("qwen4", [1, 2, 3], sys_cache, cache_type="system")
+        lru.insert_cache("qwen4", [1, 2, 3, 4, 5], full_cache, cache_type="assistant")
+
+        # Next request sharing [1, 2, 3] must hit the clean system checkpoint,
+        # not trim the contaminated assistant entry.
+        fetched, rest = lru.fetch_nearest_cache("qwen4", [1, 2, 3, 9, 10])
+        self.assertIsNotNone(fetched)
+        self.assertEqual(rest, [9, 10])
+        mx.eval(fetched[1][0], sys_state)
+        self.assertTrue(bool(mx.array_equal(fetched[1][0], sys_state).item()))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1701,10 +1701,10 @@ class _LayerCache(ArraysCache):
         self.lengths = None
 
     def is_trimmable(self):
-        return True
-
-    def trim(self, n):
-        return n
+        # Recurrent GatedDeltaNet, conv, and PLE n-gram states cannot be rewound.
+        # Returning False keeps `LRUPromptCache` from trimming past-turn states
+        # or deleting clean `cache_type="system"` prefix checkpoints.
+        return False
 
     @classmethod
     def from_state(cls, state):
