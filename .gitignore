@@ -147,3 +147,5 @@ dmypy.json
 
 # Local reference verification env
 .venv-ref/
+# required by the python-uv canary
+.venv/
