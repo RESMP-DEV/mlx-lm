@@ -57,6 +57,46 @@ class ModelProviderAdapterMapTest(unittest.TestCase):
         self.assertEqual(_canonical_model_key("default_model"), "default_model")
         self.assertIsNone(_canonical_model_key(None))
 
+    def test_request_adapter_wins_over_cli_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            cli_args = types.SimpleNamespace(
+                model=str(model_dir),
+                adapter_path="/cli/adapter",
+                draft_model=None,
+                chat_template=None,
+                trust_remote_code=False,
+            )
+            provider = ModelProvider(cli_args)
+            captured = {}
+            provider._load = lambda model, adapter, draft: captured.update(
+                model=model, adapter=adapter, draft=draft
+            )
+            provider.load(str(model_dir), adapter_path="/request/adapter")
+            self.assertEqual(captured["adapter"], "/request/adapter")
+            provider.load(str(model_dir))
+            self.assertEqual(captured["adapter"], "/cli/adapter")
+
+    def test_request_adapter_with_no_cli_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            cli_args = types.SimpleNamespace(
+                model=str(model_dir),
+                adapter_path=None,
+                draft_model=None,
+                chat_template=None,
+                trust_remote_code=False,
+            )
+            provider = ModelProvider(cli_args)
+            captured = {}
+            provider._load = lambda model, adapter, draft: captured.update(
+                model=model, adapter=adapter, draft=draft
+            )
+            provider.load(str(model_dir), adapter_path="/request/adapter")
+            self.assertEqual(captured["adapter"], "/request/adapter")
+
 
 class DummyModelProvider:
     def __init__(self, with_draft=False, kv_bits=None, quantized_kv_start=0):
