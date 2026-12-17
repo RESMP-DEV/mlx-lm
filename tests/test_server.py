@@ -3,10 +3,13 @@
 import http
 import io
 import json
+import tempfile
 import threading
 import time
+import types
 import unittest
 from queue import Queue
+from pathlib import Path
 from unittest import mock
 
 import mlx.core as mx
@@ -23,9 +26,76 @@ from mlx_lm.server import (
     ToolCallFormatter,
     TimeBudget,
     _make_sampler,
+    _canonical_model_key,
+    ModelProvider,
 )
 from mlx_lm.tool_parsers import pythonic
 from mlx_lm.utils import load
+
+
+class ModelProviderAdapterMapTest(unittest.TestCase):
+    def test_cli_adapter_applies_to_named_model_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            adapter_dir = Path(tmp) / "adapter"
+            model_dir.mkdir()
+            adapter_dir.mkdir()
+            cli_args = types.SimpleNamespace(
+                model=str(model_dir),
+                adapter_path=str(adapter_dir),
+                draft_model=None,
+                chat_template=None,
+                trust_remote_code=False,
+            )
+            provider = ModelProvider(cli_args)
+            self.assertEqual(provider._adapter_map["default_model"], str(adapter_dir))
+            self.assertEqual(
+                provider._adapter_map[str(model_dir.resolve())], str(adapter_dir)
+            )
+
+    def test_canonical_model_key_keeps_non_paths(self):
+        self.assertEqual(_canonical_model_key("default_model"), "default_model")
+        self.assertIsNone(_canonical_model_key(None))
+
+    def test_request_adapter_wins_over_cli_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            cli_args = types.SimpleNamespace(
+                model=str(model_dir),
+                adapter_path="/cli/adapter",
+                draft_model=None,
+                chat_template=None,
+                trust_remote_code=False,
+            )
+            provider = ModelProvider(cli_args)
+            captured = {}
+            provider._load = lambda model, adapter, draft: captured.update(
+                model=model, adapter=adapter, draft=draft
+            )
+            provider.load(str(model_dir), adapter_path="/request/adapter")
+            self.assertEqual(captured["adapter"], "/request/adapter")
+            provider.load(str(model_dir))
+            self.assertEqual(captured["adapter"], "/cli/adapter")
+
+    def test_request_adapter_with_no_cli_adapter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            model_dir = Path(tmp) / "model"
+            model_dir.mkdir()
+            cli_args = types.SimpleNamespace(
+                model=str(model_dir),
+                adapter_path=None,
+                draft_model=None,
+                chat_template=None,
+                trust_remote_code=False,
+            )
+            provider = ModelProvider(cli_args)
+            captured = {}
+            provider._load = lambda model, adapter, draft: captured.update(
+                model=model, adapter=adapter, draft=draft
+            )
+            provider.load(str(model_dir), adapter_path="/request/adapter")
+            self.assertEqual(captured["adapter"], "/request/adapter")
 
 
 class DummyModelProvider:

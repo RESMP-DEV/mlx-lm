@@ -381,6 +381,14 @@ class TimeBudget:
         raise StopIteration()
 
 
+def _canonical_model_key(path: Optional[str]) -> Optional[str]:
+    """Resolve a local model path so request and CLI spellings match."""
+    if path is None:
+        return None
+    candidate = Path(path)
+    return str(candidate.resolve()) if candidate.exists() else path
+
+
 class ModelProvider:
     def __init__(self, cli_args: argparse.Namespace):
         """Load models on demand and persist them across the whole process."""
@@ -407,6 +415,10 @@ class ModelProvider:
         self._draft_model_map = {}
         self._model_map["default_model"] = self.cli_args.model
         self._adapter_map["default_model"] = self.cli_args.adapter_path
+        if self.cli_args.model and self.cli_args.adapter_path:
+            self._adapter_map[_canonical_model_key(self.cli_args.model)] = (
+                self.cli_args.adapter_path
+            )
         self._draft_model_map["default_model"] = self.cli_args.draft_model
 
         # Build the tokenizer config for later use in load
@@ -490,7 +502,11 @@ class ModelProvider:
             self.load("default_model", None, "default_model")
 
     def load(self, model_path, adapter_path=None, draft_model_path=None):
-        adapter_path = self._adapter_map.get(model_path, adapter_path)
+        if adapter_path is None:
+            adapter_path = self._adapter_map.get(
+                model_path,
+                self._adapter_map.get(_canonical_model_key(model_path)),
+            )
         model_path = self._model_map.get(model_path, model_path)
         draft_model_path = self._draft_model_map.get(draft_model_path, draft_model_path)
 
