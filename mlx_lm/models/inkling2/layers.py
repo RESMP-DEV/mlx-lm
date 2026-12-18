@@ -496,7 +496,7 @@ class LatentKVAttention(FullAttention):
         )
         # The reference prepends the left context: the window for a tap is
         # the token that many steps back, zero before the start of the sequence.
-        context = mx.pad(states.astype(mx.float32), [(0, 0), (0, K - 1), (0, 0)])
+        context = mx.pad(states.astype(mx.float32), [(0, 0), (K - 1, 0), (0, 0)])
         if os.environ.get("MLX_DEBUG_CONV"):
             print("DBG", "states", states.shape, "taps", taps.shape, "weights", weights.shape, "context", context.shape, flush=True)
         windows = mx.stack(
@@ -506,7 +506,7 @@ class LatentKVAttention(FullAttention):
         out = (windows * weights).sum(axis=-1).reshape(B, L, C)
         # The reference keeps the residual and divides by the layer scale.
         residual = states.astype(mx.float32)
-        return (out + residual) / math.sqrt(2 * K + 1), context
+        return ((out + residual) / math.sqrt(2 * K + 1)).astype(states.dtype), context
 
     def __call__(
         self,
@@ -519,6 +519,10 @@ class LatentKVAttention(FullAttention):
         conv_mask: mx.array | None,
     ) -> mx.array:
         kv_cache = cache[0] if cache is not None else None
+        # The cache offset is the position of the first current token. Read it
+        # before the update advances it by L, or the log-scaling positions
+        # shift by the whole chunk.
+        offset = kv_cache.offset if kv_cache is not None else 0
         B, L, _ = hidden_states.shape
         latent = (self.kv_a_scale * self.kv_a_proj(key_hidden_states)).astype(mx.float32)
         key_taps = self.k_sconv.weight_proj(key_hidden_states).astype(mx.float32)
@@ -552,7 +556,6 @@ class LatentKVAttention(FullAttention):
             self.eps,
         ).astype(value.dtype)
 
-        offset = kv_cache.offset if kv_cache is not None else 0
         position_ids = _positions(offset, L).astype(mx.float32)
         tau = 1.0 + self.log_scaling_alpha * mx.log(
             mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0)
@@ -586,7 +589,7 @@ class Experts(nn.Module):
         super().__init__()
         dims, hidden = args.hidden_size, args.intermediate_size
         num_experts = args.n_routed_experts
-        # The rows alternate between gate and up, as in the checkpoint.
+        # The checkpoint stores gate and up as contiguous halves.
         self.gate_up_proj = SwitchLinear(dims, 2 * hidden, num_experts, bias=False)
         self.down_proj = SwitchLinear(hidden, dims, num_experts, bias=False)
         self.act_fn = SoftcappedSwiGLU(args)
@@ -599,7 +602,8 @@ class Experts(nn.Module):
         if do_sort:
             x, idx, inv_order = _gather_sort(x, indices)
         gate_up = self.gate_up_proj(x, idx, sorted_indices=do_sort)
-        x = self.act_fn(gate_up[..., 0::2], gate_up[..., 1::2])
+        hidden = gate_up.shape[-1] // 2
+        x = self.act_fn(gate_up[..., :hidden], gate_up[..., hidden:])
         x = self.down_proj(x, idx, sorted_indices=do_sort)
         if do_sort:
             x = _scatter_unsort(x, inv_order, indices.shape)

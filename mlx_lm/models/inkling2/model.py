@@ -322,6 +322,7 @@ class Model(nn.Module):
                     ".mlp.gate.e_score_correction_bias",
                     ".forget_gate_proj.weight",
                     ".message_gate_proj.weight",
+                    ".conv1d.weight",
                 )
             )
 
