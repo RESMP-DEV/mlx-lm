@@ -96,9 +96,6 @@ def _make_kl_forward_kernel():
         max_q = simd_max(max_q);
         max_p = simd_max(max_p);
 
-        // All threads must read the maxs before the sums overwrite them
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         // Share the sum_exp across the threadgroup
         sum_exp_q *= metal::fast::exp(prev_max_q - max_q);
         sum_exp_p *= metal::fast::exp(prev_max_p - max_p);
@@ -158,7 +155,7 @@ def _make_kl_forward_kernel():
         if (simd_lane_id == 0) {
             shared[simd_group_id] = kl;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_none);
         kl = shared[simd_lane_id];
         kl = simd_sum(kl);
 
@@ -267,9 +264,6 @@ def _make_kl_backward_kernel():
         max_p = shared[simd_lane_id * 2 + 1];
         max_q = simd_max(max_q);
         max_p = simd_max(max_p);
-
-        // All threads must read the maxs before the sums overwrite them
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Share the sum_exp across the threadgroup
         sum_exp_q *= metal::fast::exp(prev_max_q - max_q);
@@ -481,9 +475,6 @@ def _make_js_forward_kernel():
         max_q = simd_max(max_q);
         max_p = simd_max(max_p);
 
-        // All threads must read the maxs before the sums overwrite them
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
         // Share the sum_exp across the threadgroup
         sum_exp_q *= metal::fast::exp(prev_max_q - max_q);
         sum_exp_p *= metal::fast::exp(prev_max_p - max_p);
@@ -670,9 +661,6 @@ def _make_js_backward_kernel():
         max_p = shared[simd_lane_id * 2 + 1];
         max_q = simd_max(max_q);
         max_p = simd_max(max_p);
-
-        // All threads must read the maxs before the sums overwrite them
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Share the sum_exp across the threadgroup
         sum_exp_q *= metal::fast::exp(prev_max_q - max_q);

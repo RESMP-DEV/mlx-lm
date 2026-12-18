@@ -15,6 +15,7 @@ from mlx_lm.models.inkling2.layers import (
     BlockAttentionResidual,
     DecoderLayer,
     FullDecoderLayer,
+    LatentKVAttention,
     MessageInput,
     ShortConvolution,
     SlidingDecoderLayer,
@@ -45,6 +46,11 @@ class TextModel(PipelineMixin, nn.Module):
             )
             for i in range(args.num_hidden_layers)
         ]
+        # The lane's MLA latent-KV patch replaces the attention on the patched
+        # layers. The cache for those layers then holds the latent and the
+        # per-token convolution taps instead of the key and the value.
+        for i in sorted(args.patched_layer_ids):
+            self.layers[i].self_attn = LatentKVAttention(args, i)
         self.final_input = BlockAttentionResidual(args.hidden_size)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         if args.loop_config is not None:

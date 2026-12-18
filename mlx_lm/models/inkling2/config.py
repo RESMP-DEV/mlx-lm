@@ -42,10 +42,14 @@ class TextArgs(BaseModelArgs):
     route_scale: float
     final_logit_softcapping: float
     loop_config: dict | None = None
+    patch_config: dict | None = None
 
     def __post_init__(self):
         loop = self.loop_config or {}
         self.loop_core = range(loop.get("core_start", 0), loop.get("core_end", 0))
+        patch = self.patch_config or {}
+        self.latent_rank = int(patch.get("latent_rank", 0))
+        self.patched_layer_ids = set(patch.get("patched_layer_ids", []))
 
 
 @dataclass

@@ -1,5 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
+import os
+
 import math
 from functools import partial
 from typing import Any
@@ -274,20 +276,30 @@ class Attention(nn.Module):
         relative_states: mx.array,
         cache: Any | None,
         tau: mx.array | None = None,
+        fetched: tuple[mx.array, mx.array] | None = None,
+        out_scale: mx.array | None = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
         gate = self.gate_proj(hidden_states)
         sinks = self.sink_proj(hidden_states)
 
         query_states = query_states.reshape(B, L, self.num_heads, -1)
-        key_states = key_states.reshape(B, L, self.num_key_value_heads, -1)
-        value_states = value_states.reshape(B, L, self.num_key_value_heads, -1)
         relative_states = relative_states.reshape(B, L, self.num_heads, -1)
         query_states = self.q_l2_clip(query_states)
-        key_states = self.k_l2_clip(key_states)
-        value_states = unweighted_rms_norm(
-            value_states.astype(mx.float32), self.eps
-        ).astype(value_states.dtype)
+        if fetched is None:
+            key_states = self.k_l2_clip(
+                key_states.reshape(B, L, self.num_key_value_heads, -1)
+            )
+            value_states = unweighted_rms_norm(
+                value_states.reshape(B, L, self.num_key_value_heads, -1).astype(
+                    mx.float32
+                ),
+                self.eps,
+            ).astype(value_states.dtype)
+        else:
+            # The latent-KV path has already normalized the key and the value.
+            key_states = fetched[0]
+            value_states = fetched[1]
         relative_states = self.rel_l2_clip(relative_states)
         if tau is not None:
             query_states = (query_states.astype(mx.float32) * tau).astype(
@@ -301,11 +313,15 @@ class Attention(nn.Module):
         query_states = query_states.transpose(0, 2, 1, 3)
         key_states = key_states.transpose(0, 2, 1, 3)
         value_states = value_states.transpose(0, 2, 1, 3)
-        if cache is not None:
+        if fetched is None and cache is not None:
             key_states, value_states = cache.update_and_fetch(key_states, value_states)
         attn_output = self._attention(
             query_states, key_states, value_states, position_bias, sinks, cache
         )
+        if out_scale is not None:
+            # The latent-KV variant scales the attention output per head before
+            # the gated output projection.
+            attn_output = attn_output * out_scale.astype(attn_output.dtype)[None, None, :, None]
 
         attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
         attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
@@ -446,6 +462,113 @@ class FullAttention(Attention):
             kv_cache,
             tau=tau[..., None, None],
         )
+
+
+
+class LatentKVAttention(FullAttention):
+    """MLA-style latent KV compression, matching the lane's patched model.
+
+    The key and the value are factorized through a rank ``latent_rank``
+    projection with a per-rank scale. The dynamic short convolution runs over
+    the expanded key and value with per-token taps taken from the layer input,
+    so the cache holds the latent and the taps rather than the key and the
+    value, and the expansion is recomputed for the whole sequence on every
+    step. That is what the reference model does.
+    """
+
+    def __init__(self, args: TextArgs, layer_idx: int):
+        super().__init__(args)
+        rank = args.latent_rank
+        dims = self.num_key_value_heads * self.head_dim
+        self.kv_a_proj = nn.Linear(args.hidden_size, rank, bias=False)
+        self.kv_a_scale = mx.ones(rank)
+        self.kv_b_k = nn.Linear(rank, dims, bias=False)
+        self.kv_b_v = nn.Linear(rank, dims, bias=False)
+        self.out_scale = mx.ones(self.num_heads)
+
+    @staticmethod
+    def _full_conv(states: mx.array, taps: mx.array, conv) -> mx.array:
+        """The dynamic short convolution over an expanded key or value."""
+        B, L, C = states.shape
+        K, H = conv.kernel_size, conv.num_heads
+        weights = conv.static_weight.astype(mx.float32).T.reshape(H, -1, K) + taps.reshape(
+            B, L, H, 1, K
+        )
+        # The reference prepends the left context: the window for a tap is
+        # the token that many steps back, zero before the start of the sequence.
+        context = mx.pad(states.astype(mx.float32), [(0, 0), (0, K - 1), (0, 0)])
+        if os.environ.get("MLX_DEBUG_CONV"):
+            print("DBG", "states", states.shape, "taps", taps.shape, "weights", weights.shape, "context", context.shape, flush=True)
+        windows = mx.stack(
+            [context[:, K - 1 - lag : K - 1 - lag + L] for lag in range(K)], axis=-1
+        )
+        windows = windows.reshape(B, L, H, -1, K)
+        out = (windows * weights).sum(axis=-1).reshape(B, L, C)
+        # The reference keeps the residual and divides by the layer scale.
+        residual = states.astype(mx.float32)
+        return (out + residual) / math.sqrt(2 * K + 1), context
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        key_hidden_states: mx.array,
+        value_hidden_states: mx.array,
+        *,
+        cache: Any | None,
+        conv_states: list,
+        conv_mask: mx.array | None,
+    ) -> mx.array:
+        kv_cache = cache[0] if cache is not None else None
+        B, L, _ = hidden_states.shape
+        latent = (self.kv_a_scale * self.kv_a_proj(key_hidden_states)).astype(mx.float32)
+        key_taps = self.k_sconv.weight_proj(key_hidden_states).astype(mx.float32)
+        value_taps = self.v_sconv.weight_proj(value_hidden_states).astype(mx.float32)
+        taps = mx.concatenate([key_taps, value_taps], axis=-1)
+        if kv_cache is not None:
+            latent_all, taps_all = kv_cache.update_and_fetch(latent[:, None], taps[:, None])
+        else:
+            latent_all, taps_all = latent[:, None], taps[:, None]
+        latent_all = latent_all[:, 0]
+        taps_all = taps_all[:, 0]
+        split = self.k_sconv.num_heads * self.k_sconv.kernel_size
+        key = self.kv_b_k(latent_all.astype(self.kv_b_k.weight.dtype))
+        value = self.kv_b_v(latent_all.astype(self.kv_b_v.weight.dtype))
+        key, key_context = self._full_conv(key, taps_all[..., :split], self.k_sconv)
+        value, value_context = self._full_conv(value, taps_all[..., split:], self.v_sconv)
+        # The reference recomputes this convolution over the whole sequence, so
+        # the convolution state of the patched layers is never read. The cache
+        # bookkeeping still wants a window, so the expanded key and value are
+        # handed back as the state.
+        conv_states[0] = key_context
+        conv_states[1] = value_context
+        if os.environ.get("MLX_DEBUG_CONV"):
+            print("DBG latent", "key", key.shape, "value", value.shape, "taps", taps_all.shape, "latent", latent_all.shape, flush=True)
+        # The latent path keeps the whole expanded sequence, so the key and
+        # the value are longer than the query.
+        key_len = key.shape[1]
+        key = self.k_l2_clip(key.reshape(B, key_len, self.num_key_value_heads, -1))
+        value = unweighted_rms_norm(
+            value.reshape(B, key_len, self.num_key_value_heads, -1).astype(mx.float32),
+            self.eps,
+        ).astype(value.dtype)
+
+        offset = kv_cache.offset if kv_cache is not None else 0
+        position_ids = _positions(offset, L).astype(mx.float32)
+        tau = 1.0 + self.log_scaling_alpha * mx.log(
+            mx.maximum((position_ids + 1) / self.log_scaling_n_floor, 1.0)
+        )
+        return self._attend(
+            hidden_states,
+            self.q_proj(hidden_states),
+            key,
+            value,
+            self.r_proj(hidden_states),
+            kv_cache,
+            tau=tau[..., None, None],
+            fetched=(key, value),
+            out_scale=self.out_scale,
+        )
+
 
 
 class SoftcappedSwiGLU(nn.Module):

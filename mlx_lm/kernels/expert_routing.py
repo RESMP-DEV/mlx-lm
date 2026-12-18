@@ -4,11 +4,7 @@
 
 import mlx.core as mx
 
-from mlx_lm.kernels.common import scalar
-
-__all__ = [
-    "expert_routing",
-]
+from ._common import scalar
 
 _ROUTING_SOURCE = """
     constexpr int R = (E + 31) / 32;
