@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Smoke-test the real Qwen3.8-Flash-Next-4bit checkpoint through the port.
 
@@ -25,8 +27,13 @@ import mlx.core as mx
 import mlx.nn as nn
 
 _DT = {
-    "F16": mx.float16, "BF16": mx.bfloat16, "F32": mx.float32,
-    "U8": mx.uint8, "U32": mx.uint32, "I32": mx.int32, "I64": mx.int64,
+    "F16": mx.float16,
+    "BF16": mx.bfloat16,
+    "F32": mx.float32,
+    "U8": mx.uint8,
+    "U32": mx.uint32,
+    "I32": mx.int32,
+    "I64": mx.int64,
 }
 
 
@@ -54,11 +61,15 @@ def main() -> None:
     args = ap.parse_args()
     path = Path(args.path)
 
+    from mlx.utils import tree_flatten
+
     from mlx_lm.generate import generate
     from mlx_lm.utils import (
-        _get_classes, infer_quant_config, load_config, load_tokenizer,
+        _get_classes,
+        infer_quant_config,
+        load_config,
+        load_tokenizer,
     )
-    from mlx.utils import tree_flatten
 
     t0 = time.perf_counter()
     config = load_config(path)
@@ -67,9 +78,9 @@ def main() -> None:
 
     def strip_prefix(k: str) -> str:
         if k.startswith("model.language_model."):
-            return "model." + k[len("model.language_model."):]
+            return "model." + k[len("model.language_model.") :]
         if k.startswith("language_model."):
-            return k[len("language_model."):]
+            return k[len("language_model.") :]
         return k
 
     meta: dict = {}
@@ -83,9 +94,7 @@ def main() -> None:
     q = config.get("quantization", {})
     default = {k: v for k, v in q.items() if not isinstance(v, dict)}
 
-    overrides = {
-        strip_prefix(k): v for k, v in q.items() if isinstance(v, dict)
-    }
+    overrides = {strip_prefix(k): v for k, v in q.items() if isinstance(v, dict)}
 
     def class_predicate(p, m):
         if p in overrides:
@@ -113,23 +122,29 @@ def main() -> None:
         loaded.update(weights)
         for _, v in tree_flatten(model.parameters()):
             mx.eval(v)
-        print(f"  shard {i + 1}/{len(shards)} resident "
-              f"{mx.metal.get_active_memory() / 2**30:.1f} GiB", flush=True)
+        print(
+            f"  shard {i + 1}/{len(shards)} resident "
+            f"{mx.metal.get_active_memory() / 2**30:.1f} GiB",
+            flush=True,
+        )
         time.sleep(1.0)
 
     tree = dict(tree_flatten(model.parameters()))
     missing = set(tree) - loaded
     assert not missing, f"never loaded: {sorted(missing)[:10]}"
-    print(f"load: {time.perf_counter() - t0:.1f}s ({len(tree)} tensors, "
-          f"{mx.metal.get_active_memory() / 2**30:.1f} GiB resident)")
+    print(
+        f"load: {time.perf_counter() - t0:.1f}s ({len(tree)} tensors, "
+        f"{mx.metal.get_active_memory() / 2**30:.1f} GiB resident)"
+    )
 
     prompt = "The capital of France is"
     inputs = tokenizer(prompt, return_tensors="mlx").pop("input_ids")
     print(f"prompt ({inputs.shape[1]} tok): {prompt!r}")
 
     t0 = time.perf_counter()
-    out = generate(model, tokenizer, prompt=prompt, max_tokens=args.max_tokens,
-                   verbose=False)
+    out = generate(
+        model, tokenizer, prompt=prompt, max_tokens=args.max_tokens, verbose=False
+    )
     dt = time.perf_counter() - t0
     n = args.max_tokens
     print(f"generate: {dt:.1f}s ({n / dt:.1f} tok/s incl. prefill)")

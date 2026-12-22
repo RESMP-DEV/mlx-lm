@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 import unittest
 
 import mlx.core as mx
@@ -22,7 +24,9 @@ def flat_logits(vocab=1000):
 
 def moderate_logits(vocab=1000):
     x = mx.zeros(vocab)
-    x[0]=5.0; x[1]=4.0; x[2]=3.0
+    x[0] = 5.0
+    x[1] = 4.0
+    x[2] = 3.0
     return x
 
 

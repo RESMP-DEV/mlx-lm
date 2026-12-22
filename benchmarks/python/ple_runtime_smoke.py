@@ -197,9 +197,11 @@ def main() -> None:
         "prompt_tokens": prompt_tokens,
         "generated_tokens": generated_tokens,
         "decode_tokens_per_second": round(
-            len(decode_latencies) / (sum(decode_latencies) / 1000)
-            if decode_latencies
-            else 0.0,
+            (
+                len(decode_latencies) / (sum(decode_latencies) / 1000)
+                if decode_latencies
+                else 0.0
+            ),
             3,
         ),
         "resident_parameter_bytes": resident_bytes(model),

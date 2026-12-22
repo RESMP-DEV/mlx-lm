@@ -77,6 +77,16 @@ LOOP_CONFIG = {
     },
 }
 
+# The MLA latent-KV patch of the lane's model: one full-attention layer holds
+# the latent and the convolution taps instead of the key and the value.
+LATENT_CONFIG = {
+    **CONFIG,
+    "text_config": {
+        **CONFIG["text_config"],
+        "patch_config": {"latent_rank": 16, "patched_layer_ids": [7]},
+    },
+}
+
 UNPADDED_VOCAB = CONFIG["text_config"]["unpadded_vocab_size"]
 
 
@@ -220,6 +230,75 @@ class TestInkling2(unittest.TestCase):
         cache = model.make_cache()
         steps = [model(tokens[:, :6], cache=cache), model(tokens[:, 6:12], cache=cache)]
         steps += [model(tokens[:, i : i + 1], cache=cache) for i in range(12, 20)]
+        self.assertTrue(
+            mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
+        )
+
+    def test_latent_attention_chunked_matches_forward(self):
+        """The latent-KV path keeps the positions of a growing cache."""
+        from mlx_lm.models.cache import ArraysCache, KVCache
+        from mlx_lm.models.inkling2 import layers
+
+        mx.random.seed(0)
+        args = inkling2.ModelArgs.from_dict(LATENT_CONFIG).text
+        attn = layers.LatentKVAttention(args, layer_idx=0)
+        hidden = args.hidden_size
+        x = mx.random.uniform(-1, 1, shape=(1, 12, hidden))
+        full = attn(x, x, x, cache=None, conv_states=[None] * 4, conv_mask=None)
+
+        cache = [KVCache(), ArraysCache(4)]
+        steps = []
+        for start in range(0, 12, 3):
+            chunk = x[:, start : start + 3]
+            steps.append(
+                attn(
+                    chunk,
+                    chunk,
+                    chunk,
+                    cache=cache,
+                    conv_states=[None] * 4,
+                    conv_mask=None,
+                )
+            )
+        self.assertTrue(
+            mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
+        )
+
+    def test_latent_attention_positions_come_from_the_pre_fetch_offset(self):
+        """The attention offset is the position before the cache update."""
+        from mlx_lm.models.cache import ArraysCache, KVCache
+        from mlx_lm.models.inkling2 import layers
+
+        mx.random.seed(0)
+        args = inkling2.ModelArgs.from_dict(LATENT_CONFIG).text
+        attn = layers.LatentKVAttention(args, layer_idx=0)
+        hidden = args.hidden_size
+        x = mx.random.uniform(-1, 1, shape=(1, 8, hidden))
+
+        seen = []
+        original = attn._attention
+
+        def spy(query, key, value, position_bias, sinks, cache, offset):
+            seen.append(offset)
+            return original(query, key, value, position_bias, sinks, cache, offset)
+
+        attn._attention = spy
+        cache = [KVCache(), ArraysCache(4)]
+        for start in range(0, 8, 2):
+            chunk = x[:, start : start + 2]
+            attn(
+                chunk, chunk, chunk, cache=cache, conv_states=[None] * 4, conv_mask=None
+            )
+        self.assertEqual(seen, [0, 2, 4, 6])
+
+    def test_cached_matches_forward_with_latent_kv(self):
+        model = create_model(config=LATENT_CONFIG)
+        tokens = mx.random.randint(0, UNPADDED_VOCAB, (1, 12))
+        full = model(tokens)
+
+        cache = model.make_cache()
+        steps = [model(tokens[:, :5], cache=cache)]
+        steps += [model(tokens[:, i : i + 1], cache=cache) for i in range(5, 12)]
         self.assertTrue(
             mx.allclose(mx.concatenate(steps, axis=1), full, rtol=1e-4, atol=1e-4)
         )

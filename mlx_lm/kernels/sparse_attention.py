@@ -624,6 +624,11 @@ def indexed_attention(
         return None
     group = _group(heads, kv_heads)
     wn = _simdgroups(dim)
+    if group is None or wn is None or variant is None:
+        return None
+    kernel_variant = VARIANTS.get(variant)
+    if kernel_variant is None:
+        return None
     # The kernel does not read the unused inputs below. A one-element input becomes a
     # scalar in the kernel: use 64.
     unused = mx.zeros((64,), q.dtype)
@@ -637,7 +642,7 @@ def indexed_attention(
     if indices.shape[-1] % block:
         pad = block - indices.shape[-1] % block
         indices = mx.concatenate([indices, mx.full((L, pad), -1, mx.int32)], axis=-1)
-    return _kernel(VARIANTS[variant], v is not None)(
+    return _kernel(kernel_variant, v is not None)(
         inputs=[
             q,
             q_pe,

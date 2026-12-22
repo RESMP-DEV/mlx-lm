@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Generate a tiny random qwen4_exp reference checkpoint and logits.
 
@@ -15,7 +17,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 from transformers import (
     Qwen4ExpConfig,
     Qwen4ExpForConditionalGeneration,
@@ -67,16 +68,58 @@ TEXT_KWARGS = dict(
     ple_embed_dim=64,
     ple_layer_ids=[2],
     eos_token_id=EOS,
-    rope_parameters=RopeParameters(
-        rope_theta=10_000_000, partial_rotary_factor=0.25
-    ),
+    rope_parameters=RopeParameters(rope_theta=10_000_000, partial_rotary_factor=0.25),
 )
 
 # Deterministic prompts, ids well inside the vocab, tokens 2..99 arbitrary.
 PROMPTS = {
     "dense": [5, 9, 2, 7, 3, 8, 4, 6, 0, 11],
-    "sparse": [12, 44, 7, 91, 3, 58, 20, 66, 15, 82, 29, 5, 71, 38, 94, 10, 47, 63, 26, 88, 52, 17, 76, 33],
-    "eos_reset": [6, 30, 72, 19, EOS, 41, 8, 55, 27, EOS, 63, 14, 86, 37, 2, 70, 23, 49],
+    "sparse": [
+        12,
+        44,
+        7,
+        91,
+        3,
+        58,
+        20,
+        66,
+        15,
+        82,
+        29,
+        5,
+        71,
+        38,
+        94,
+        10,
+        47,
+        63,
+        26,
+        88,
+        52,
+        17,
+        76,
+        33,
+    ],
+    "eos_reset": [
+        6,
+        30,
+        72,
+        19,
+        EOS,
+        41,
+        8,
+        55,
+        27,
+        EOS,
+        63,
+        14,
+        86,
+        37,
+        2,
+        70,
+        23,
+        49,
+    ],
 }
 
 
@@ -113,9 +156,9 @@ def main() -> None:
     model = Qwen4ExpForConditionalGeneration(cfg).eval()
 
     rp = dict(model.config.text_config.rope_parameters)
-    assert float(rp["rope_theta"]) == 1e7 and float(rp["partial_rotary_factor"]) == 0.25, (
-        f"rope parameters did not stick: {rp}"
-    )
+    assert (
+        float(rp["rope_theta"]) == 1e7 and float(rp["partial_rotary_factor"]) == 0.25
+    ), f"rope parameters did not stick: {rp}"
 
     out_dir = HERE / args.name
     out_dir.mkdir(exist_ok=True)
@@ -129,8 +172,10 @@ def main() -> None:
         for name, ids in PROMPTS.items():
             out = model(input_ids=torch.tensor([ids]), use_cache=False)
             logits[name] = out.logits[0].float().numpy()
-            print(f"{name}: logits {logits[name].shape} |abs mean| "
-                  f"{np.abs(logits[name]).mean():.4f}")
+            print(
+                f"{name}: logits {logits[name].shape} |abs mean| "
+                f"{np.abs(logits[name]).mean():.4f}"
+            )
 
     np.savez(HERE / f"{args.name}-ref.npz", **logits)
     print("wrote reference logits")

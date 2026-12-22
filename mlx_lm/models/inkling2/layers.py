@@ -1,8 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
-import os
-
 import math
+import os
 from functools import partial
 from typing import Any
 
@@ -136,8 +135,16 @@ class ShortConvolution(nn.Module):
         K = self.kernel_size
         residual = hidden_states.astype(mx.float32)
         window = _conv_input(hidden_states, conv_state, conv_mask, K)
-        # As the reference, the conv runs in the weight dtype.
-        out = self.conv1d(window.astype(self.conv1d.weight.dtype))
+        # As the reference, the conv runs with an fp32 weight, whatever dtype
+        # the rest of the model was cast to.
+        out = mx.conv1d(
+            window.astype(mx.float32),
+            self.conv1d.weight.astype(mx.float32),
+            self.conv1d.stride,
+            self.conv1d.padding,
+            self.conv1d.dilation,
+            self.conv1d.groups,
+        )
         out = (out.astype(mx.float32) + residual) / math.sqrt(K + 1)
         return out.astype(hidden_states.dtype), window
 
@@ -278,8 +285,14 @@ class Attention(nn.Module):
         tau: mx.array | None = None,
         fetched: tuple[mx.array, mx.array] | None = None,
         out_scale: mx.array | None = None,
+        offset: int | None = None,
     ) -> mx.array:
         B, L, _ = hidden_states.shape
+        # The position of the first current token. Read it before the cache
+        # update below advances the offset, unless the caller already captured
+        # it before its own update (the latent-KV path).
+        if offset is None:
+            offset = cache.offset if cache is not None else 0
         gate = self.gate_proj(hidden_states)
         sinks = self.sink_proj(hidden_states)
 
@@ -316,21 +329,30 @@ class Attention(nn.Module):
         if fetched is None and cache is not None:
             key_states, value_states = cache.update_and_fetch(key_states, value_states)
         attn_output = self._attention(
-            query_states, key_states, value_states, position_bias, sinks, cache
+            query_states, key_states, value_states, position_bias, sinks, cache, offset
         )
         if out_scale is not None:
             # The latent-KV variant scales the attention output per head before
             # the gated output projection.
-            attn_output = attn_output * out_scale.astype(attn_output.dtype)[None, None, :, None]
+            attn_output = (
+                attn_output * out_scale.astype(attn_output.dtype)[None, None, :, None]
+            )
 
         attn_output = attn_output.reshape(B, L, -1).astype(mx.float32)
         attn_output = attn_output * mx.sigmoid(gate.astype(mx.float32))
         return self.o_proj(attn_output.astype(gate.dtype))
 
-    def _attention(self, query, key, value, position_bias, sinks, cache) -> mx.array:
+    def _attention(
+        self, query, key, value, position_bias, sinks, cache, offset
+    ) -> mx.array:
         B, _, L, _ = query.shape
         S = key.shape[2]
-        end = cache.offset if cache is not None else L
+        # ``offset`` is the position of the first current token, so the end of
+        # the current chunk is ``offset + L``. The cache is read only for the
+        # ring order of its keys, never for its offset: the latent-KV cache
+        # holds one latent row per token, but its offset is not the authority
+        # on key positions.
+        end = offset + L
         bf16 = query.dtype == key.dtype == value.dtype == mx.bfloat16
         if L > 1 and not self.training and _use_kernels() and bf16:
             key_start = mx.broadcast_to(S - end, (B,))
@@ -464,7 +486,6 @@ class FullAttention(Attention):
         )
 
 
-
 class LatentKVAttention(FullAttention):
     """MLA-style latent KV compression, matching the lane's patched model.
 
@@ -491,14 +512,25 @@ class LatentKVAttention(FullAttention):
         """The dynamic short convolution over an expanded key or value."""
         B, L, C = states.shape
         K, H = conv.kernel_size, conv.num_heads
-        weights = conv.static_weight.astype(mx.float32).T.reshape(H, -1, K) + taps.reshape(
-            B, L, H, 1, K
-        )
+        weights = conv.static_weight.astype(mx.float32).T.reshape(
+            H, -1, K
+        ) + taps.reshape(B, L, H, 1, K)
         # The reference prepends the left context: the window for a tap is
         # the token that many steps back, zero before the start of the sequence.
         context = mx.pad(states.astype(mx.float32), [(0, 0), (K - 1, 0), (0, 0)])
         if os.environ.get("MLX_DEBUG_CONV"):
-            print("DBG", "states", states.shape, "taps", taps.shape, "weights", weights.shape, "context", context.shape, flush=True)
+            print(
+                "DBG",
+                "states",
+                states.shape,
+                "taps",
+                taps.shape,
+                "weights",
+                weights.shape,
+                "context",
+                context.shape,
+                flush=True,
+            )
         windows = mx.stack(
             [context[:, K - 1 - lag : K - 1 - lag + L] for lag in range(K)], axis=-1
         )
@@ -506,7 +538,9 @@ class LatentKVAttention(FullAttention):
         out = (windows * weights).sum(axis=-1).reshape(B, L, C)
         # The reference keeps the residual and divides by the layer scale.
         residual = states.astype(mx.float32)
-        return ((out + residual) / math.sqrt(2 * K + 1)).astype(states.dtype), context
+        return ((out + residual) / math.sqrt(2 * K + 1)).astype(
+            states.dtype
+        ), context.astype(states.dtype)
 
     def __call__(
         self,
@@ -524,12 +558,16 @@ class LatentKVAttention(FullAttention):
         # shift by the whole chunk.
         offset = kv_cache.offset if kv_cache is not None else 0
         B, L, _ = hidden_states.shape
-        latent = (self.kv_a_scale * self.kv_a_proj(key_hidden_states)).astype(mx.float32)
+        latent = (self.kv_a_scale * self.kv_a_proj(key_hidden_states)).astype(
+            mx.float32
+        )
         key_taps = self.k_sconv.weight_proj(key_hidden_states).astype(mx.float32)
         value_taps = self.v_sconv.weight_proj(value_hidden_states).astype(mx.float32)
         taps = mx.concatenate([key_taps, value_taps], axis=-1)
         if kv_cache is not None:
-            latent_all, taps_all = kv_cache.update_and_fetch(latent[:, None], taps[:, None])
+            latent_all, taps_all = kv_cache.update_and_fetch(
+                latent[:, None], taps[:, None]
+            )
         else:
             latent_all, taps_all = latent[:, None], taps[:, None]
         latent_all = latent_all[:, 0]
@@ -538,7 +576,9 @@ class LatentKVAttention(FullAttention):
         key = self.kv_b_k(latent_all.astype(self.kv_b_k.weight.dtype))
         value = self.kv_b_v(latent_all.astype(self.kv_b_v.weight.dtype))
         key, key_context = self._full_conv(key, taps_all[..., :split], self.k_sconv)
-        value, value_context = self._full_conv(value, taps_all[..., split:], self.v_sconv)
+        value, value_context = self._full_conv(
+            value, taps_all[..., split:], self.v_sconv
+        )
         # The reference recomputes this convolution over the whole sequence, so
         # the convolution state of the patched layers is never read. The cache
         # bookkeeping still wants a window, so the expanded key and value are
@@ -546,7 +586,18 @@ class LatentKVAttention(FullAttention):
         conv_states[0] = key_context
         conv_states[1] = value_context
         if os.environ.get("MLX_DEBUG_CONV"):
-            print("DBG latent", "key", key.shape, "value", value.shape, "taps", taps_all.shape, "latent", latent_all.shape, flush=True)
+            print(
+                "DBG latent",
+                "key",
+                key.shape,
+                "value",
+                value.shape,
+                "taps",
+                taps_all.shape,
+                "latent",
+                latent_all.shape,
+                flush=True,
+            )
         # The latent path keeps the whole expanded sequence, so the key and
         # the value are longer than the query.
         key_len = key.shape[1]
@@ -570,8 +621,8 @@ class LatentKVAttention(FullAttention):
             tau=tau[..., None, None],
             fetched=(key, value),
             out_scale=self.out_scale,
+            offset=offset,
         )
-
 
 
 class SoftcappedSwiGLU(nn.Module):

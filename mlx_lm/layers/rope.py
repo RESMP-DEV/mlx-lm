@@ -93,6 +93,8 @@ class Llama3RoPE(nn.Module):
         self.max_position_embeddings = max_position_embeddings
         self.traditional = traditional
 
+        if scaling_config is None:
+            raise ValueError("Llama3RoPE requires a scaling_config with a factor")
         factor = scaling_config["factor"]
         low_freq_factor = scaling_config.get("low_freq_factor", 1.0)
         high_freq_factor = scaling_config.get("high_freq_factor", 4.0)
@@ -245,7 +247,6 @@ class ProportionalRoPE(nn.Module):
 
 
 class DynamicNTKScalingRoPE(nn.Module):
-
     def __init__(
         self,
         dims: int,
@@ -314,9 +315,12 @@ def initialize_rope(
         )
     else:
         rope_type = "default"
+    config = scaling_config or {}
+    if rope_type != "default" and not config:
+        raise ValueError(f"rope_type {rope_type!r} requires a scaling_config")
 
     if rope_type in ["default", "linear"]:
-        scale = 1 / scaling_config["factor"] if rope_type == "linear" else 1.0
+        scale = 1 / config["factor"] if rope_type == "linear" else 1.0
         return nn.RoPE(dims, traditional=traditional, base=base, scale=scale)
 
     elif rope_type == "dynamic":
@@ -325,7 +329,7 @@ def initialize_rope(
             max_position_embeddings=max_position_embeddings,
             traditional=traditional,
             base=base,
-            factor=scaling_config["factor"],
+            factor=config["factor"],
         )
 
     elif rope_type == "llama3":
@@ -334,12 +338,12 @@ def initialize_rope(
             max_position_embeddings=max_position_embeddings,
             traditional=traditional,
             base=base,
-            scaling_config=scaling_config,
+            scaling_config=config,
         )
     elif rope_type in ("yarn", "deepseek_yarn", "telechat3-yarn"):
-        scaling_factor = scaling_config["factor"]
+        scaling_factor = config["factor"]
         rope_kwargs = {
-            key: scaling_config[key]
+            key: config[key]
             for key in [
                 "original_max_position_embeddings",
                 "beta_fast",

@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Dump logits from the MLX qwen4_exp port on a tiny reference checkpoint.
 
@@ -44,8 +46,10 @@ def main() -> None:
     for name, ids in prompts.items():
         out = model(mx.array([ids]))
         logits[name] = np.array(out[0], copy=False)
-        print(f"{name}: logits {logits[name].shape} |abs mean| "
-              f"{np.abs(logits[name]).mean():.4f}")
+        print(
+            f"{name}: logits {logits[name].shape} |abs mean| "
+            f"{np.abs(logits[name]).mean():.4f}"
+        )
 
     np.savez(HERE / f"{args.name}-mlx.npz", **logits)
     print("wrote mlx logits")

@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Dump stage-level GDN tensors from the transformers reference.
 
@@ -11,7 +13,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 import transformers.models.qwen4_exp.modeling_qwen4_exp as mq
 from transformers import Qwen4ExpForConditionalGeneration
 
@@ -24,9 +25,21 @@ _orig_chunk = mq.torch_chunk_gated_delta_rule
 
 def spy_chunk(*args, **kwargs):
     out, state = _orig_chunk(*args, **kwargs)
-    cap["kd_q"] = args[0].detach().float().numpy() if len(args) > 0 else kwargs["query"].detach().float().numpy()
-    cap["kd_k"] = args[1].detach().float().numpy() if len(args) > 1 else kwargs["key"].detach().float().numpy()
-    cap["kd_v"] = args[2].detach().float().numpy() if len(args) > 2 else kwargs["value"].detach().float().numpy()
+    cap["kd_q"] = (
+        args[0].detach().float().numpy()
+        if len(args) > 0
+        else kwargs["query"].detach().float().numpy()
+    )
+    cap["kd_k"] = (
+        args[1].detach().float().numpy()
+        if len(args) > 1
+        else kwargs["key"].detach().float().numpy()
+    )
+    cap["kd_v"] = (
+        args[2].detach().float().numpy()
+        if len(args) > 2
+        else kwargs["value"].detach().float().numpy()
+    )
     cap["kd_g"] = kwargs["g"].detach().float().numpy()
     cap["kd_beta"] = kwargs["beta"].detach().float().numpy()
     cap["kd_core"] = out.detach().float().numpy()

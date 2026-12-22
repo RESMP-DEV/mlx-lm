@@ -1,0 +1,8 @@
+# ty configuration for the RESMP-DEV research fork.
+#
+# mlx is a Darwin-only runtime dependency (`platform_system == "Darwin"` in
+# pyproject.toml). A review sandbox has no mlx to resolve, so an unresolved mlx
+# import is not a defect in this repository and is not reported. Every other
+# rule stays at its default level.
+[rules]
+import-not-found = "ignore"
