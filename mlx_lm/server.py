@@ -40,9 +40,8 @@ from ._version import __version__
 from .generate import (
     DEFAULT_QUANTIZED_KV_START,
     BatchGenerator,
+    StopSequences,
     TextStateMachine,
-    make_stop_sequences,
-    make_text_state_machine,
     stream_generate,
 )
 from .models.cache import LRUPromptCache, make_prompt_cache
@@ -481,7 +480,7 @@ class ModelProvider:
         self.model_key = (model_path, adapter_path, draft_model_path)
         self.model = model
         self.tokenizer = tokenizer
-        self.processor = load_processor(model, config)
+        self.processor = load_processor(config)
         self.draft_model = draft_model
         self.is_batchable = is_batchable
 
@@ -809,8 +808,11 @@ class ResponseGenerator:
         if rs is not None:
             return rs
 
-        stop_sequences = make_stop_sequences(tokenizer, stop_words)
-        text_sm = make_text_state_machine(tokenizer, stop_words)
+        stop_sequences = StopSequences(
+            [(t,) for t in tokenizer.eos_token_ids]
+            + [tuple(tokenizer.encode(w, add_special_tokens=False)) for w in stop_words]
+        )
+        text_sm = TextStateMachine.from_tokenizer(tokenizer, stop_words=stop_words)
 
         if len(self._state_machine_cache) > 100:
             self._state_machine_cache.clear()
@@ -1717,16 +1719,12 @@ class APIHandler(BaseHTTPRequestHandler):
         tool_formatter = ToolCallFormatter(ctx.tool_parser, request.tools, self.stream)
 
         # Initialize the text state machine
-        sm_state = ctx.text_sm.make_state(ctx.initial_state)
+        reader = ctx.text_sm.reader(state=ctx.initial_state)
 
         # Variables to save the generated text, tokens, logprobs, tools etc
-        prev_state = ctx.initial_state
         finish_reason = "stop"
-        reasoning_text = ""
         made_tool_call = False
-        tool_text = ""
-        tool_calls = []
-        text = ""
+        pending = TextStateMachine.Delta()
         tokens = []
         token_logprobs = []
         top_tokens = []
@@ -1736,29 +1734,16 @@ class APIHandler(BaseHTTPRequestHandler):
                 logging.debug(gen.text)
 
                 # Advance the text state machine to strip control sequences
-                if gen.finish_reason == "stop":
-                    sm_state, current_state = TextStateMachine.discard(sm_state)
-                    segments = [(current_state, "")]
+                if gen.finish_reason is None:
+                    delta = reader.feed(gen.text)
                 elif gen.finish_reason == "length":
-                    sm_state, segments = TextStateMachine.split(sm_state, gen.text)
-                    sm_state, flushed, current_state = TextStateMachine.flush(sm_state)
-                    segments.append((current_state, flushed))
+                    # Flush the held text: it is real content.
+                    delta = reader.feed(gen.text) + reader.finish()
                 else:
-                    sm_state, segments = TextStateMachine.split(sm_state, gen.text)
-
-                # Collect the clean text by state: reasoning, tool, or normal
-                for current_state, clean_text in segments:
-                    if current_state == "reasoning":
-                        reasoning_text += clean_text
-                    elif current_state == "tool":
-                        tool_text += clean_text
-                    elif current_state == "normal":
-                        if prev_state == "tool":
-                            tool_calls.append(tool_text)
-                            tool_text = ""
-                            made_tool_call = True
-                        text += clean_text
-                    prev_state = current_state
+                    # A stop drops the last text and the held buffer.
+                    delta = reader.discard()
+                made_tool_call = made_tool_call or bool(delta.tool_calls)
+                pending += delta
 
                 # Add the tokens and logprobs to the vars.
                 tokens.append(gen.token)
@@ -1769,37 +1754,31 @@ class APIHandler(BaseHTTPRequestHandler):
 
                 if (
                     self.stream
-                    and current_state != "tool"
-                    and (text or tool_calls or reasoning_text)
+                    and reader.state != "tool"
+                    and (pending.content or pending.reasoning or pending.tool_calls)
                 ):
                     resp = self.generate_response(
-                        text,
+                        pending.content,
                         None,
-                        tool_calls=tool_formatter(tool_calls),
-                        reasoning_text=reasoning_text,
+                        tool_calls=tool_formatter(pending.tool_calls),
+                        reasoning_text=pending.reasoning,
                     )
                     self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
                     self.wfile.flush()
-                    reasoning_text = ""
-                    text = ""
-                    tool_calls = []
+                    pending = TextStateMachine.Delta()
 
                 if gen.finish_reason is not None:
                     finish_reason = gen.finish_reason
-
-            if prev_state == "tool" and tool_text:
-                tool_calls.append(tool_text)
-                made_tool_call = True
 
             if finish_reason == "stop" and made_tool_call:
                 finish_reason = "tool_calls"
 
             if self.stream:
                 resp = self.generate_response(
-                    text,
+                    pending.content,
                     finish_reason,
-                    tool_calls=tool_formatter(tool_calls),
-                    reasoning_text=reasoning_text,
+                    tool_calls=tool_formatter(pending.tool_calls),
+                    reasoning_text=pending.reasoning,
                 )
                 self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
                 self.wfile.flush()
@@ -1818,7 +1797,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 resp = self.generate_response(
-                    text,
+                    pending.content,
                     finish_reason,
                     len(ctx.prompt),
                     len(tokens),
@@ -1826,8 +1805,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     token_logprobs=token_logprobs,
                     top_tokens=top_tokens,
                     tokens=tokens,
-                    reasoning_text=reasoning_text,
-                    tool_calls=tool_formatter(tool_calls),
+                    reasoning_text=pending.reasoning,
+                    tool_calls=tool_formatter(pending.tool_calls),
                 )
                 if logging.getLogger().isEnabledFor(logging.DEBUG):
                     response_debug = json.dumps(resp, indent="\t")

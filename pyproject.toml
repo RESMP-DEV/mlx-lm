@@ -37,7 +37,8 @@ Repository = "https://github.com/ml-explore/mlx-lm"
 Issues = "https://github.com/ml-explore/mlx-lm/issues"
 
 [project.optional-dependencies]
-test = ["datasets", "lm-eval", "Pillow"]
+server = ["fastapi", "pydantic>=2", "uvicorn"]
+test = ["mlx-lm[server]", "datasets", "lm-eval", "Pillow", "httpx", "jsonschema", "openai"]
 train = ["datasets", "tqdm"]
 evaluate = ["lm-eval", "tqdm"]
 vision = ["Pillow"]

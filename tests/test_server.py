@@ -139,11 +139,11 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [("</tool_call>", "normal")],
             }
         )
-        state = sm.make_state()
-        state, text, _ = sm.step(state, "hi <tool_call>body</tool_call> bye")
-        state, rest, _ = sm.flush(state)
-        full = text + rest
-        self.assertEqual(full, "hi body bye")
+        reader = sm.reader()
+        delta = reader.feed("hi <tool_call>body</tool_call> bye")
+        delta += reader.finish()
+        self.assertEqual(delta.content, "hi  bye")
+        self.assertEqual(delta.tool_calls, ("body",))
 
     def test_back_to_back_tool_calls(self):
         sm = TextStateMachine(
@@ -152,12 +152,12 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [("</tool_call>", "normal")],
             }
         )
-        state = sm.make_state()
-        state, t1, _ = sm.step(state, "<tool_call>call1</tool_call>")
-        state, t2, _ = sm.step(state, "<tool_call>call2</tool_call>")
-        state, rest, _ = sm.flush(state)
-        full = t1 + t2 + rest
-        self.assertEqual(full, "call1call2")
+        reader = sm.reader()
+        delta = reader.feed("<tool_call>call1</tool_call>")
+        delta += reader.feed("<tool_call>call2</tool_call>")
+        delta += reader.finish()
+        self.assertEqual(delta.tool_calls, ("call1", "call2"))
+        self.assertEqual(delta.content, "")
 
     def test_partial_match_buffered_then_flushed(self):
         sm = TextStateMachine(
@@ -166,15 +166,13 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [("</tool_call>", "normal")],
             }
         )
-        # First enter tool state
-        state = sm.make_state()
-        state, text, s = sm.step(state, "<tool_call>body</")
-        self.assertEqual(s, "tool")
-        # 'body' is emitted, '</' is buffered (partial match of '</tool_call>')
-        self.assertEqual(text, "body")
+        reader = sm.reader()
+        delta = reader.feed("<tool_call>body</")
+        self.assertEqual(delta.content, "")
+        self.assertEqual(delta.tool_calls, ())
         # flush releases the buffered text
-        state, rest, s = sm.flush(state)
-        self.assertEqual(rest, "</")
+        delta += reader.finish()
+        self.assertEqual(delta.tool_calls, ("body</",))
 
     def test_discard_drops_buffer(self):
         sm = TextStateMachine(
@@ -182,12 +180,14 @@ class TestTextStateMachine(unittest.TestCase):
                 "normal": [("STOP", "normal")],
             }
         )
-        state = sm.make_state()
-        state, text, s = sm.step(state, "hello ST")
-        self.assertEqual(text, "hello ")
+        reader = sm.reader()
+        delta = reader.feed("hello ST")
+        self.assertEqual(delta.content, "hello ")
         # discard drops the buffered 'ST'
-        state, s = sm.discard(state)
-        self.assertEqual(s, "normal")
+        delta = reader.discard()
+        self.assertEqual(delta.content, "")
+        # The dropped buffer no longer completes the stop word.
+        self.assertEqual(reader.feed("OP world").content, "OP world")
 
     def test_stop_words_stripped(self):
         sm = TextStateMachine(
@@ -195,10 +195,10 @@ class TestTextStateMachine(unittest.TestCase):
                 "normal": [("STOP", "normal")],
             }
         )
-        state = sm.make_state()
-        state, text, _ = sm.step(state, "hello STOP world")
-        state, rest, _ = sm.flush(state)
-        self.assertEqual(text + rest, "hello  world")
+        reader = sm.reader()
+        delta = reader.feed("hello STOP world")
+        delta += reader.finish()
+        self.assertEqual(delta.content, "hello  world")
 
     def test_reasoning_to_tool_transition(self):
         # A tool call started inside a reasoning block must enter "tool".
@@ -209,13 +209,11 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [("</tool>", "normal")],
             }
         )
-        state = sm.make_state()
-        state, _, s = sm.step(state, "<think>hmm")
-        self.assertEqual(s, "reasoning")
-        state, _, s = sm.step(state, "<tool>")
-        self.assertEqual(s, "tool")
-        state, _, s = sm.step(state, "</tool>")
-        self.assertEqual(s, "normal")
+        reader = sm.reader()
+        delta = reader.feed("<think>hmm<tool>body</tool>after")
+        self.assertEqual(delta.reasoning, "hmm")
+        self.assertEqual(delta.tool_calls, ("body",))
+        self.assertEqual(delta.content, "after")
 
     def test_empty_end_marker_stays_in_tool_on_discard(self):
         # Models with an empty tool_call_end (e.g. Mistral) never leave "tool";
@@ -226,12 +224,11 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [],
             }
         )
-        state = sm.make_state()
-        state, text, s = sm.step(state, "[TOOL_CALLS]f[ARGS]{}")
-        self.assertEqual(s, "tool")
-        self.assertEqual(text, "f[ARGS]{}")
-        state, s = sm.discard(state)
-        self.assertEqual(s, "tool")
+        reader = sm.reader()
+        delta = reader.feed("[TOOL_CALLS]f[ARGS]{}")
+        self.assertEqual(delta.content, "")
+        delta = reader.discard()
+        self.assertEqual(delta.tool_calls, ("f[ARGS]{}",))
 
     def test_split_keeps_text_in_its_state(self):
         # Held text released by a transition belongs to the state before it.
@@ -242,21 +239,23 @@ class TestTextStateMachine(unittest.TestCase):
                 "tool": [("</tool_call>", "normal")],
             }
         )
-        state = sm.make_state()
-        state, segments = sm.split(state, "x <")
-        self.assertEqual(segments, [("normal", "x ")])
-        state, segments = sm.split(state, "<tool_call>{}")
-        self.assertEqual(segments, [("normal", "<"), ("tool", "{}")])
-        state, segments = sm.split(state, "</tool_call>")
-        self.assertEqual(segments, [("tool", ""), ("normal", "")])
+        reader = sm.reader()
+        delta = reader.feed("x <")
+        self.assertEqual(delta.content, "x ")
+        delta = reader.feed("<tool_call>{}")
+        self.assertEqual(delta.content, "<")
+        self.assertEqual(delta.tool_calls, ())
+        delta = reader.feed("</tool_call>")
+        self.assertEqual(delta.content, "")
+        self.assertEqual(delta.tool_calls, ("{}",))
 
     def test_held_text_read_once(self):
         sm = TextStateMachine({"normal": [("##", "normal")]})
-        state = sm.make_state()
-        state, t1, _ = sm.step(state, "a #")
-        state, t2, _ = sm.step(state, "# b")
-        state, rest, _ = sm.flush(state)
-        self.assertEqual(t1 + t2 + rest, "a  b")
+        reader = sm.reader()
+        delta = reader.feed("a #")
+        delta += reader.feed("# b")
+        delta += reader.finish()
+        self.assertEqual(delta.content, "a  b")
 
 
 class TestToolCallFormatter(unittest.TestCase):
@@ -474,11 +473,13 @@ class TestServer(unittest.TestCase):
         )
 
         # Verify the text state machine strips tool call markers
-        text_state = text_sm.make_state()
-        text_state, clean_text, s = text_sm.step(text_state, "hello[TOOL_CALLS]body")
-        self.assertEqual(s, "tool")
+        reader = text_sm.reader()
+        delta = reader.feed("hello[TOOL_CALLS]body")
         # 'hello' is before the match, 'body' flows through (no tool_call_end)
-        self.assertEqual(clean_text, "hellobody")
+        self.assertEqual(delta.content, "hello")
+        self.assertFalse(reader.stopped)
+        delta = reader.discard()
+        self.assertEqual(delta.tool_calls, ("body",))
 
         # Verify EOS stops via the stop matcher
         self.assertTrue(stop_sequences.matcher().advance(2))
