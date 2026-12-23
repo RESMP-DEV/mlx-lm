@@ -1154,7 +1154,7 @@ class TextStateMachine:
         call, but the transitions of a response format still can. Stop words
         are stripped from the text in every state.
         """
-        transitions = {}
+        transitions: dict[str, list[tuple[str, TextState | None]]] = {}
 
         if tokenizer.has_thinking:
             transitions.setdefault("normal", []).append(

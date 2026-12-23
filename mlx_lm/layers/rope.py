@@ -319,6 +319,12 @@ def initialize_rope(
     if rope_type != "default" and not config:
         raise ValueError(f"rope_type {rope_type!r} requires a scaling_config")
 
+    def max_position_kwargs() -> dict:
+        """The max_position_embeddings argument, or nothing so the default applies."""
+        if max_position_embeddings is None:
+            return {}
+        return {"max_position_embeddings": max_position_embeddings}
+
     if rope_type in ["default", "linear"]:
         scale = 1 / config["factor"] if rope_type == "linear" else 1.0
         return nn.RoPE(dims, traditional=traditional, base=base, scale=scale)
@@ -326,7 +332,7 @@ def initialize_rope(
     elif rope_type == "dynamic":
         return DynamicNTKScalingRoPE(
             dims=dims,
-            max_position_embeddings=max_position_embeddings,
+            **max_position_kwargs(),
             traditional=traditional,
             base=base,
             factor=config["factor"],
@@ -335,7 +341,7 @@ def initialize_rope(
     elif rope_type == "llama3":
         return Llama3RoPE(
             dims=dims,
-            max_position_embeddings=max_position_embeddings,
+            **max_position_kwargs(),
             traditional=traditional,
             base=base,
             scaling_config=config,
@@ -352,11 +358,11 @@ def initialize_rope(
                 "mscale_all_dim",
                 "truncate",
             ]
-            if key in scaling_config
+            if key in config
         }
         return YarnRoPE(
             dims=dims,
-            max_position_embeddings=max_position_embeddings,
+            **max_position_kwargs(),
             traditional=traditional,
             scaling_factor=scaling_factor,
             base=base,
@@ -366,23 +372,21 @@ def initialize_rope(
         return SuScaledRoPE(
             dims=dims,
             base=base,
-            max_position_embeddings=max_position_embeddings,
-            original_max_position_embeddings=scaling_config[
-                "original_max_position_embeddings"
-            ],
-            short_factor=scaling_config["short_factor"],
-            long_factor=scaling_config["long_factor"],
+            **max_position_kwargs(),
+            original_max_position_embeddings=config["original_max_position_embeddings"],
+            short_factor=config["short_factor"],
+            long_factor=config["long_factor"],
         )
     elif rope_type == "proportional":
         return ProportionalRoPE(
             dims=dims,
-            rotated_dims=int(dims * scaling_config.get("partial_rotary_factor", 1.0)),
+            rotated_dims=int(dims * config.get("partial_rotary_factor", 1.0)),
             traditional=traditional,
             base=base,
-            factor=scaling_config.get("factor", 1.0),
+            factor=config.get("factor", 1.0),
         )
     elif rope_type == "mrope":
-        mrope_section = scaling_config.get("mrope_section", [])
+        mrope_section = config.get("mrope_section", [])
         assert (
             len(mrope_section) == 3
         ), f"MRoPE currently only supports 3 sections, got {len(mrope_section)}."

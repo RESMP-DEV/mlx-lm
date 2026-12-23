@@ -1740,8 +1740,9 @@ class APIHandler(BaseHTTPRequestHandler):
                     # Flush the held text: it is real content.
                     delta = reader.feed(gen.text) + reader.finish()
                 else:
-                    # A stop drops the last text and the held buffer.
-                    delta = reader.discard()
+                    # Feed the terminating text first: content before the stop
+                    # marker is real, only the held partial buffer is dropped.
+                    delta = reader.feed(gen.text) + reader.discard()
                 made_tool_call = made_tool_call or bool(delta.tool_calls)
                 pending += delta
 
