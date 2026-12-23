@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Compare reference and MLX logits dumped by the parity harness."""
 

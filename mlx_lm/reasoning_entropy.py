@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 """Shannon entropy gating for reasoning model output.
 
 Measures next-token distribution entropy during reasoning and applies a
@@ -7,7 +9,6 @@ continue, converge, or redirect policy to reduce wasted thinking tokens.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any

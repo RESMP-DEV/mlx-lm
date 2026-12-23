@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Dump stage-level GDN tensors from the MLX port, fed the reference input.
 
@@ -86,7 +88,9 @@ out["core_port"] = np.array(core)
 q_ref = mx.array(ref["kd_q"])
 k_ref = mx.array(ref["kd_k"])
 v_ref = mx.array(ref["kd_v"])
-g_ref = mx.exp(mx.array(ref["kd_g"]))  # kernel boundary passes log-decay; ops takes linear
+g_ref = mx.exp(
+    mx.array(ref["kd_g"])
+)  # kernel boundary passes log-decay; ops takes linear
 beta_ref = mx.array(ref["kd_beta"])
 rep = gdn.n_v // gdn.n_k
 q_ref_u = q_ref[:, :, 0::rep]

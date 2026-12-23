@@ -11,20 +11,22 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_map
 
-from mlx_lm.models import rope_utils
-from mlx_lm.models.base import create_causal_mask, scaled_dot_product_attention
+from mlx_lm.kernels.gated_delta import gated_delta_kernel
+from mlx_lm.layers import rope as rope_layers
+from mlx_lm.layers.attention import create_causal_mask, scaled_dot_product_attention
+from mlx_lm.layers.recurrent import (
+    gated_delta_ops,
+    gated_delta_update,
+    ssm_attn,
+    ssm_update,
+)
+from mlx_lm.models import model_package
 from mlx_lm.models.cache import (
     BatchKVCache,
     KVCache,
     RotatingKVCache,
     make_prompt_cache,
 )
-from mlx_lm.models.gated_delta import (
-    gated_delta_kernel,
-    gated_delta_ops,
-    gated_delta_update,
-)
-from mlx_lm.models.ssm import ssm_attn, ssm_update
 
 
 class TestModels(unittest.TestCase):
@@ -232,10 +234,10 @@ class TestModels(unittest.TestCase):
         self.assertEqual(caches[1].offset, 3)
 
     def test_rope(self):
-        rope = rope_utils.initialize_rope(32, base=100, traditional=False)
+        rope = rope_layers.initialize_rope(32, base=100, traditional=False)
         self.assertTrue(isinstance(rope, nn.RoPE))
 
-        rope = rope_utils.initialize_rope(
+        rope = rope_layers.initialize_rope(
             32,
             base=100,
             traditional=False,
@@ -243,15 +245,15 @@ class TestModels(unittest.TestCase):
         )
         self.assertTrue(isinstance(rope, nn.RoPE))
 
-        rope = rope_utils.initialize_rope(
+        rope = rope_layers.initialize_rope(
             32,
             base=100,
             traditional=False,
             scaling_config={"rope_type": "llama3", "factor": 2.0},
         )
-        self.assertTrue(isinstance(rope, rope_utils.Llama3RoPE))
+        self.assertTrue(isinstance(rope, rope_layers.Llama3RoPE))
 
-        rope = rope_utils.initialize_rope(
+        rope = rope_layers.initialize_rope(
             16,
             base=100.0,
             traditional=False,
@@ -260,7 +262,7 @@ class TestModels(unittest.TestCase):
                 "partial_rotary_factor": 0.5,
             },
         )
-        self.assertTrue(isinstance(rope, rope_utils.ProportionalRoPE))
+        self.assertTrue(isinstance(rope, rope_layers.ProportionalRoPE))
         expected_freqs = 100.0 ** (mx.arange(0, 8, 2, dtype=mx.float32) / 16)
         self.assertTrue(mx.allclose(rope._freqs[:4], expected_freqs))
         self.assertTrue(mx.all(mx.isinf(rope._freqs[4:])))
@@ -289,7 +291,7 @@ class TestModels(unittest.TestCase):
         self.assertTrue(mx.allclose(y, expected))
 
     def test_su_scaled_rope_no_mutation(self):
-        rope = rope_utils.SuScaledRoPE(
+        rope = rope_layers.SuScaledRoPE(
             dims=8,
             max_position_embeddings=131072,
             original_max_position_embeddings=4096,
@@ -301,7 +303,7 @@ class TestModels(unittest.TestCase):
         self.assertTrue((x == 1).all())
 
     def test_yarn_rope_no_mutation(self):
-        rope = rope_utils.YarnRoPE(
+        rope = rope_layers.YarnRoPE(
             dims=8,
             scaling_factor=2.0,
             mscale=1.0,
@@ -420,7 +422,7 @@ class TestModels(unittest.TestCase):
         not mx.metal.is_available(), "Global scale is only supported on Metal backend"
     )
     def test_switch_linear_global_scale(self):
-        from mlx_lm.models.switch_layers import SwitchLinear
+        from mlx_lm.layers.moe import SwitchLinear
 
         mx.random.seed(0)
         E, N, K = 8, 128, 256
@@ -487,8 +489,8 @@ class TestModels(unittest.TestCase):
         from dataclasses import replace
 
         from mlx_lm import utils
+        from mlx_lm.layers.moe import QuantizedSwitchLinear
         from mlx_lm.models import bailing_moe_v3
-        from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 
         args = bailing_moe_v3.ModelArgs(
             vocab_size=64,
@@ -549,7 +551,9 @@ class TestModels(unittest.TestCase):
         for projection in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "g_proj"):
             self.assertIsInstance(getattr(mla, projection), nn.Linear)
         for projection in ("embed_q", "unembed_out"):
-            self.assertIsInstance(getattr(mla, projection), bailing_moe_v3.MultiLinear)
+            self.assertIsInstance(
+                getattr(mla, projection), bailing_moe_v3.layers.MultiLinear
+            )
 
         base_scale = (args.qk_nope_head_dim + args.qk_rope_head_dim) ** -0.5
         self.assertAlmostEqual(model.layers[3].attention.scale, base_scale)
@@ -846,8 +850,7 @@ class TestModels(unittest.TestCase):
                 ngram_size=3,
                 heads_per_ngram=2,
                 ngram_vocab_size_base=101,
-                split_ngram_parts=4,
-                ple_embed_dim=64,
+                ple_embed_dim=128,
                 ple_layer_ids=[2],
                 eos_token_id=1,
                 rope_parameters={
@@ -858,17 +861,57 @@ class TestModels(unittest.TestCase):
         )
         model = qwen4_exp.Model(args)
 
-        # The n-gram shards load under both names: `shard_{i}` (HF) and
-        # `shards.{i}` (this file, and mlx-vlm conversions).
-        weights = dict(tree_flatten(model.parameters()))
-        shard_keys = [k for k in weights if ".ngram_embedding.shards." in k]
-        self.assertEqual(len(shard_keys), 4)
-        hf = {
-            k.replace(".ngram_embedding.shards.", ".ngram_embedding.shard_"): v
-            for k, v in weights.items()
-        }
-        self.assertEqual(set(model.sanitize(hf)), set(weights))
-        self.assertEqual(set(model.sanitize(weights)), set(weights))
+        # Each checkpoint layout (split block inject, n-gram row shards, norms
+        # as `w` for HF and mlx-vlm) must sanitize to the model weights.
+        ref = copy.deepcopy(model)
+        nn.quantize(
+            ref,
+            32,
+            4,
+            class_predicate=lambda _, m: hasattr(m, "to_quantized")
+            and m.weight.shape[-1] % 32 == 0,
+        )
+        weights = dict(tree_flatten(ref.parameters()))
+        self.assertEqual(set(ref.sanitize(weights)), set(weights))
+        r = args.text.hc_lowrank
+        n = len(ref.model.layers[1].ple.ple_embedding.ngram_embedding)
+        layouts = [
+            ("model.language_model.", True, "shard_"),  # HF
+            ("language_model.model.", True, "shards."),  # mlx-vlm
+            ("language_model.model.", False, "shard_"),  # TensorFold
+            ("model.", False, "shards."),  # older mlx-lm conversions
+        ]
+        for pre, raw, shard in layouts:
+            ckpt = {}
+            for k, v in weights.items():
+                if raw and k.endswith(qwen4_exp.checkpoint._FOLD_ONE):
+                    v = v - 1
+                ckpt[k.replace("model.", pre, 1)] = v
+            for k in [k for k in ckpt if k.endswith("input_mix_weight_down.weight")]:
+                p = k[: -len("weight")]
+                inject = p.replace("input_mix_weight_down", "block_inject_weight")
+                for name in ("weight", "scales", "biases"):
+                    v = ckpt.pop(p + name)
+                    ckpt[p + name] = v[:r]
+                    ckpt[inject + name] = v[r:]
+            p = pre + "layers.1.ple.ple_embedding.ngram_embedding."
+            for name in ("weight", "scales", "biases"):
+                table = mx.concatenate([ckpt.pop(f"{p}{h}.{name}") for h in range(n)])
+                rows = math.ceil(table.shape[0] / 128) * 128
+                table = mx.pad(table, [(0, rows - table.shape[0]), (0, 0)])
+                for i, part in enumerate(mx.split(table, 4)):
+                    ckpt[f"{p}{shard}{i}.{name}"] = part
+            out = ref.sanitize(ckpt)
+            self.assertEqual(set(out), set(weights))
+            for k, v in weights.items():
+                self.assertTrue(mx.array_equal(out[k], v), (pre, k))
+
+        # The checkpoint's n-gram hash constants are checked, then dropped.
+        key = "model.layers.1.ple.ple_embedding.layer_multipliers"
+        mults = model.model.layers[1].ple.ple_embedding._mults
+        self.assertEqual(model.sanitize({key: mults}), {})
+        with self.assertRaises(ValueError):
+            model.sanitize({key: mults + 2})
 
         self.model_test_runner(
             model, args.model_type, args.text.vocab_size, args.text.num_hidden_layers
@@ -1124,7 +1167,7 @@ class TestModels(unittest.TestCase):
         self.assertEqual(args.rope_theta, 1000.0)
         self.assertEqual(args.rope_scaling, config["rope_parameters"])
         model = qwen3.Model(args)
-        self.assertIsInstance(model.layers[0].self_attn.rope, rope_utils.YarnRoPE)
+        self.assertIsInstance(model.layers[0].self_attn.rope, rope_layers.YarnRoPE)
 
         # Flat fields from older configs still take priority.
         config["rope_theta"] = 2000.0
@@ -1159,14 +1202,16 @@ class TestModels(unittest.TestCase):
         }
         hf_norm_key = "model.language_model.layers.0.input_layernorm.weight"
         hf_conv_key = "model.language_model.layers.0.linear_attn.conv1d.weight"
-        mlx_norm_key = "language_model.model.layers.0.input_layernorm.weight"
-        mlx_conv_key = "language_model.model.layers.0.linear_attn.conv1d.weight"
+        mlx_norm_key = "model.language_model.layers.0.input_layernorm.weight"
+        mlx_conv_key = "model.language_model.layers.0.linear_attn.conv1d.weight"
 
         for model_type, hf_mtp_key in (
             ("qwen3_5", "mtp.fc.weights"),
             ("qwen3_5_moe", "mtp.fc.weight"),
         ):
-            module = importlib.import_module(f"mlx_lm.models.{model_type}")
+            module = importlib.import_module(
+                f"mlx_lm.models.{model_package({'model_type': model_type})}"
+            )
             args = module.ModelArgs.from_dict(
                 {
                     "model_type": model_type,
@@ -1215,7 +1260,9 @@ class TestModels(unittest.TestCase):
         biases = -1.5 * scales
         signs = mx.where(mx.random.bernoulli(0.5, (width,), key=k3), 1.0, -1.0)
         dense = mx.dequantize(weight, scales, biases, group_size=128, bits=2)
-        dense = phq.hadamard_rotate(dense.astype(mx.float32), 512, signs, inverse=True)
+        dense = phq.layers.hadamard_rotate(
+            dense.astype(mx.float32), 512, signs, inverse=True
+        )
         packed = {"weight": weight, "scales": scales, "biases": biases, "signs": signs}
         return packed, dense
 
@@ -1223,7 +1270,7 @@ class TestModels(unittest.TestCase):
         from mlx_lm.models import prism_hadamard_qwen35 as phq
 
         packed, dense = self._prism_hadamard_packed(192, 1024, 0)
-        layer = phq.HadamardQuantizedLinear(1024, 192, 512)
+        layer = phq.layers.HadamardQuantizedLinear(1024, 192, 512)
         layer.update(packed)
         x = mx.random.normal((3, 5, 1024), key=mx.random.key(1)).astype(mx.float16)
         self.assertTrue(
@@ -1231,7 +1278,7 @@ class TestModels(unittest.TestCase):
         )
 
         packed, table = self._prism_hadamard_packed(64, 512, 2)
-        embed = phq.HadamardQuantizedEmbedding(512, 64, 512)
+        embed = phq.layers.HadamardQuantizedEmbedding(512, 64, 512)
         embed.update(packed)
         ids = mx.array([[0, 5, 63], [7, 7, 1]])
         self.assertTrue(mx.allclose(embed(ids), table[ids], atol=1e-2))
@@ -1243,9 +1290,9 @@ class TestModels(unittest.TestCase):
         )
 
         with self.assertRaises(ValueError):
-            phq.HadamardQuantizedLinear(1024, 64, 384)
+            phq.layers.HadamardQuantizedLinear(1024, 64, 384)
         with self.assertRaises(ValueError):
-            phq.HadamardQuantizedLinear(768, 64, 512)
+            phq.layers.HadamardQuantizedLinear(768, 64, 512)
 
     def test_prism_hadamard_qwen35_matches_qwen3_5(self):
         import json
@@ -1288,6 +1335,10 @@ class TestModels(unittest.TestCase):
             "mlp.down_proj",
         )
 
+        def text_path(path):
+            # The packs name the modules as qwen3_5's text model did.
+            return path.replace("model.language_model.", "model.", 1)
+
         def build(schema, tied):
             # A packed checkpoint plus a stock qwen3_5 model holding the
             # unfolded weights.
@@ -1297,25 +1348,21 @@ class TestModels(unittest.TestCase):
                     {"model_type": "qwen3_5", "text_config": text}
                 )
             )
-            lm = ref.language_model
-            named = dict(lm.named_modules())
-            paths = [
-                p
-                for p in named
-                if p.endswith(targets) or p in ("model.embed_tokens", "lm_head")
-            ]
-            weights = dict(tree_flatten(lm.parameters()))
+            named = dict(ref.named_modules())
+            embed = "model.language_model.embed_tokens"
+            paths = [p for p in named if p.endswith(targets) or p in (embed, "lm_head")]
+            weights = {text_path(k): v for k, v in tree_flatten(ref.parameters())}
             modules = []
             for seed, path in enumerate(paths):
                 rows, width = named[path].weight.shape
                 packed, dense = self._prism_hadamard_packed(rows, width, 100 + seed)
-                weights.update({f"{path}.{k}": v for k, v in packed.items()})
+                weights.update({f"{text_path(path)}.{k}": v for k, v in packed.items()})
                 named[path].weight = dense
                 modules.append(
                     {
-                        "path": path,
+                        "path": text_path(path),
                         "block": 512,
-                        "embedding": path == "model.embed_tokens",
+                        "embedding": path == embed,
                         "dtype": "float16",
                     }
                 )
@@ -1326,7 +1373,7 @@ class TestModels(unittest.TestCase):
             config = {
                 "model_type": "prism_hadamard_qwen35",
                 "schema_version": schema,
-                "tensor_namespace": phq._NAMESPACES[schema],
+                "tensor_namespace": phq.config._NAMESPACES[schema],
                 "gdn_activation_layout": "grouped",
                 "quantization": {"bits": 2, "group_size": 128, "mode": "affine"},
                 "modules": modules,
@@ -1344,7 +1391,7 @@ class TestModels(unittest.TestCase):
                     model, _ = load_model(Path(d))
                 self.assertIsInstance(model, phq.Model)
                 n_packed = sum(
-                    isinstance(m, phq.HadamardQuantizedLinear)
+                    isinstance(m, phq.layers.HadamardQuantizedLinear)
                     for _, m in model.named_modules()
                 )
                 self.assertEqual(n_packed, len(config["modules"]))
@@ -1392,7 +1439,8 @@ class TestModels(unittest.TestCase):
 
         base = mx.arange(8, dtype=mx.float32)
         hf_norm_key = "model.language_model.layers.0.input_layernorm.weight"
-        mlx_norm_key = "language_model.model.layers.0.input_layernorm.weight"
+        mlx_norm_key = "model.language_model.layers.0.input_layernorm.weight"
+        old_mlx_norm_key = "language_model.model.layers.0.input_layernorm.weight"
 
         converted = model.sanitize(
             {
@@ -1407,7 +1455,7 @@ class TestModels(unittest.TestCase):
         self.assertTrue(mx.array_equal(converted[mlx_norm_key], base))
         self.assertFalse(any("vision_tower" in k for k in converted))
 
-        loaded = model.sanitize({mlx_norm_key: base})
+        loaded = model.sanitize({old_mlx_norm_key: base})
         self.assertIn(mlx_norm_key, loaded)
         self.assertNotIn(
             "language_model.model.model.layers.0.input_layernorm.weight", loaded
@@ -1444,7 +1492,7 @@ class TestModels(unittest.TestCase):
 
         base = mx.arange(8, dtype=mx.float32)
         hf_norm_key = "model.language_model.layers.0.input_layernorm.weight"
-        mlx_norm_key = "language_model.model.layers.0.input_layernorm.weight"
+        mlx_norm_key = "model.language_model.layers.0.input_layernorm.weight"
 
         converted = model.sanitize({hf_norm_key: base})
         self.assertIn(mlx_norm_key, converted)
@@ -1492,9 +1540,9 @@ class TestModels(unittest.TestCase):
             }
         )
 
-        gate_key = "language_model.model.layers.0.experts.switch_glu.gate_proj.weight"
-        up_key = "language_model.model.layers.0.experts.switch_glu.up_proj.weight"
-        down_key = "language_model.model.layers.0.experts.switch_glu.down_proj.weight"
+        gate_key = "model.language_model.layers.0.experts.switch_glu.gate_proj.weight"
+        up_key = "model.language_model.layers.0.experts.switch_glu.up_proj.weight"
+        down_key = "model.language_model.layers.0.experts.switch_glu.down_proj.weight"
 
         self.assertIn(gate_key, converted)
         self.assertIn(up_key, converted)
@@ -1505,8 +1553,8 @@ class TestModels(unittest.TestCase):
         self.assertFalse(any("gate_up_proj" in k for k in converted))
 
     def test_gemma4_moe_router_quantizes_to_8bit(self):
+        from mlx_lm.layers.moe import QuantizedSwitchLinear
         from mlx_lm.models import gemma4
-        from mlx_lm.models.switch_layers import QuantizedSwitchLinear
         from mlx_lm.utils import quantize_model
 
         args = gemma4.ModelArgs.from_dict(
@@ -1544,13 +1592,13 @@ class TestModels(unittest.TestCase):
             bits=4,
         )
 
-        layer = model.language_model.model.layers[0]
+        layer = model.model.language_model.layers[0]
         self.assertIsInstance(layer.router.proj, nn.QuantizedLinear)
         self.assertEqual(layer.router.proj.bits, 8)
         self.assertIsInstance(layer.experts.switch_glu.gate_proj, QuantizedSwitchLinear)
         self.assertEqual(layer.experts.switch_glu.gate_proj.bits, 4)
         self.assertEqual(
-            config["quantization"]["language_model.model.layers.0.router.proj"]["bits"],
+            config["quantization"]["model.language_model.layers.0.router.proj"]["bits"],
             8,
         )
         self.assertEqual(config["quantization"]["bits"], 4)
@@ -1732,7 +1780,7 @@ class TestModels(unittest.TestCase):
         hidden = mx.random.uniform(shape=(1, 3, args.hidden_size))
         next_hidden = mx.random.uniform(shape=(1, 1, args.hidden_size))
 
-        full_attention = plamo3.Attention(args, layer_idx=1)
+        full_attention = plamo3.layers.Attention(args, layer_idx=1)
         full_rope = CountingRoPE(full_attention.rope)
         full_attention.rope = full_rope
         full_cache = KVCache()
@@ -1748,7 +1796,7 @@ class TestModels(unittest.TestCase):
             ],
         )
 
-        sliding_attention = plamo3.Attention(args, layer_idx=0)
+        sliding_attention = plamo3.layers.Attention(args, layer_idx=0)
         sliding_rope = CountingRoPE(sliding_attention.rope)
         sliding_attention.rope = sliding_rope
         sliding_cache = RotatingKVCache(max_size=args.window_size + 1)
@@ -2087,7 +2135,7 @@ class TestModels(unittest.TestCase):
             intermediate_size=8,
             time_step_rank=2,
         )
-        block = mamba.MambaBlock(args)
+        block = mamba.layers.MambaBlock(args)
 
         x = mx.ones((1, args.intermediate_size))
         A = -mx.ones((args.intermediate_size, args.state_size))
@@ -2668,7 +2716,7 @@ class TestModels(unittest.TestCase):
             vocab_size=4,
             num_kv_shared_layers=0,
         )
-        model = gemma4_text.Gemma4TextModel(args)
+        model = gemma4_text.model.Gemma4TextModel(args)
         model.embed_tokens.weight = mx.ones((4, 32), dtype=mx.float32)
         model.embed_tokens = model.embed_tokens.to_quantized(group_size=32, bits=8)
 
@@ -2914,10 +2962,10 @@ class TestModels(unittest.TestCase):
 
         # Near ties share the weight, other picks get 1.
         gates = mx.array([[3.0, 1.0, 0.0, -1.0], [3.0, 2.99, 0.0, -1.0]])
-        inds, scores = phimoe.sparsemixer(gates, top_k=2, jitter_eps=0.01)
+        inds, scores = phimoe.layers.sparsemixer(gates, top_k=2, jitter_eps=0.01)
         self.assertEqual(inds.tolist(), [[0, 1], [0, 1]])
         self.assertTrue(mx.allclose(scores, mx.array([[1.0, 1.0], [0.5025, 1.0]])))
-        loss = lambda g: phimoe.sparsemixer(g, top_k=2, jitter_eps=0.01)[1].sum()
+        loss = lambda g: phimoe.layers.sparsemixer(g, top_k=2, jitter_eps=0.01)[1].sum()
         mx.eval(mx.grad(loss)(gates))
 
         args = phimoe.ModelArgs(
@@ -4679,7 +4727,7 @@ class TestModels(unittest.TestCase):
         for config in test_configs:
             model_type = config["model_type"]
             with self.subTest(f"Testing {model_type}", model_type=model_type):
-                arch = importlib.import_module(f"mlx_lm.models.{model_type}")
+                arch = importlib.import_module(f"mlx_lm.models.{model_package(config)}")
                 args = arch.ModelArgs.from_dict(config)
                 model = arch.Model(args)
                 self.model_test_runner(
@@ -5244,11 +5292,15 @@ class TestVLSanitize(unittest.TestCase):
     }
 
     def _assert_sanitized(self, result):
-        self.assertEqual([k for k in result if "visual" in k], [])
-        self.assertEqual([k for k in result if "vision_tower" in k], [])
-        self.assertIn("language_model.model.layers.0.self_attn.q_proj.weight", result)
-        self.assertIn("language_model.model.embed_tokens.weight", result)
-        self.assertIn("language_model.lm_head.weight", result)
+        self.assertEqual(
+            sorted(result),
+            [
+                "lm_head.weight",
+                "model.language_model.embed_tokens.weight",
+                "model.language_model.layers.0.self_attn.q_proj.weight",
+                "model.language_model.norm.weight",
+            ],
+        )
 
     def _text_config(self, model_type, **extra):
         config = {
@@ -5295,7 +5347,7 @@ class TestVLSanitize(unittest.TestCase):
                 self._assert_sanitized(model.sanitize(dict(weights)))
 
     def test_qwen3_vl_moe(self):
-        from mlx_lm.models.qwen3_vl_moe import Model, ModelArgs
+        from mlx_lm.models.qwen3_vl import Model, ModelArgs
 
         text_config = self._text_config(
             "qwen3_moe",

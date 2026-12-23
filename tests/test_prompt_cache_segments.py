@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 import unittest
 
 from mlx_lm.server import _system_prefix_end

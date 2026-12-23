@@ -8,7 +8,6 @@ import os
 import sys
 
 import mlx.core as mx
-
 import ple_runtime_smoke as smoke
 
 

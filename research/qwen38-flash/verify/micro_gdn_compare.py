@@ -1,3 +1,5 @@
+# Copyright © 2026 Apple Inc.
+
 #!/usr/bin/env python3
 """Stage-by-stage comparison of reference vs MLX GDN micro dumps."""
 
@@ -17,7 +19,9 @@ def d(name, r, m):
         return
     diff = np.abs(r - m)
     rel = diff.max() / (np.abs(r).max() + 1e-30)
-    print(f"{name:18s} max|d|={diff.max():.3e}  rel={rel:.2e}  |ref|max={np.abs(r).max():.3e}")
+    print(
+        f"{name:18s} max|d|={diff.max():.3e}  rel={rel:.2e}  |ref|max={np.abs(r).max():.3e}"
+    )
 
 
 # Raw post-conv tensors. Reference q/k are repeat_interleaved to Hv heads.
@@ -54,5 +58,7 @@ d("gdn_out", ref["gdn_out"], mlx["gdn_out"])
 
 # Per-position profile of the reference-input kernel comparison.
 c = np.abs(ref["kd_core"].astype(np.float64) - mlx["core_fromref"].astype(np.float64))
-print("core_fromref per-position max|d|:",
-      " ".join(f"[{i}]={c.max(axis=(0, 2, 3))[i]:.1e}" for i in range(c.shape[1])))
+print(
+    "core_fromref per-position max|d|:",
+    " ".join(f"[{i}]={c.max(axis=(0, 2, 3))[i]:.1e}" for i in range(c.shape[1])),
+)
