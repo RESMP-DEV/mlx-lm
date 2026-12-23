@@ -46,9 +46,12 @@ class AFMModel(nn.Module):
         for layer, c in zip(self.layers, cache):
             h = layer(h, mask, cache=c)
 
-        keys, values = cache[-1].keys_and_values()
+        last = cache[-1]
+        if last is None:
+            raise TypeError("afm7 requires a cache on its last layer")
+        keys, values = last.keys_and_values()
         # The cache already holds this step, so go back L to the start offset.
-        offset = cache[-1].offset - inputs.shape[1]
+        offset = last.offset - inputs.shape[1]
         for layer in self.kv_reuse_layers:
             h = layer(h, keys, values, offset, mask)
 

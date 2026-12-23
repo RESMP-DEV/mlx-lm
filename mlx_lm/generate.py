@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from typing import (
     Any,
     Callable,
+    cast,
     Generator,
     List,
     Literal,
@@ -1154,7 +1155,7 @@ class TextStateMachine:
         call, but the transitions of a response format still can. Stop words
         are stripped from the text in every state.
         """
-        transitions: dict[str, list[tuple[str, TextState | None]]] = {}
+        transitions: dict[str, list[tuple[str, str]]] = {}
 
         if tokenizer.has_thinking:
             transitions.setdefault("normal", []).append(
@@ -1190,7 +1191,11 @@ class TextStateMachine:
                 for word in stop_words:
                     transitions.setdefault(state, []).append((word, state))
 
-        return cls(transitions)
+        # The constructor validates every state with _check_state and raises on
+        # an unknown one, so the wider tokenizer strings are narrowed here.
+        return cls(
+            cast("dict[TextState, Sequence[tuple[str, TextState | None]]]", transitions)
+        )
 
 
 class PromptProcessingBatch:
