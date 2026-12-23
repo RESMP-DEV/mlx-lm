@@ -500,7 +500,7 @@ def _gpu_architecture() -> str:
     # For example applegpu_g17d (M5 Ultra); empty without a Metal GPU.
     if not mx.metal.is_available():
         return ""
-    return mx.device_info(mx.gpu).get("architecture", "")
+    return str(mx.device_info(mx.gpu).get("architecture", ""))
 
 
 def _gpu_generation() -> int:
@@ -632,7 +632,7 @@ def indexed_attention(
     # The kernel does not read the unused inputs below. A one-element input becomes a
     # scalar in the kernel: use 64.
     unused = mx.zeros((64,), q.dtype)
-    if q_pe is not None:
+    if q_pe is not None and k_pe is not None:
         k_pe = k_pe.reshape(-1, rope)
     else:
         q_pe = k_pe = unused
